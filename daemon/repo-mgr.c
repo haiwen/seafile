@@ -1614,6 +1614,29 @@ typedef struct _AddOptions {
     gboolean startup_scan;
 } AddOptions;
 
+/* For read-only paths, index entries keep the server's ce_mode and are never
+ * reconciled with filesystem permissions on checkout or scan. Ignore
+ * MODE_CHANGED (0100 execute bit) on non-writable paths to avoid false
+ * modification notifications on non-POSIX mounts (NTFS, exFAT, FUSE, etc.),
+ * matching WT_EVENT_CREATE_OR_UPDATE and WT_EVENT_ATTRIB handling.
+ */
+static gboolean
+is_worktree_entry_modified (struct cache_entry *ce,
+                            SeafStat *st,
+                            gboolean is_writable)
+{
+    int changed;
+
+    if (!ce)
+        return TRUE;
+
+    changed = ie_match_stat (ce, st, 0);
+    if (!is_writable && changed > 0)
+        changed &= ~MODE_CHANGED;
+
+    return changed != 0;
+}
+
 static int
 add_file (const char *repo_id,
           int version,
@@ -1653,7 +1676,7 @@ add_file (const char *repo_id,
         SyncStatus status;
 
         ce = index_name_exists (istate, path, strlen(path), 0);
-        if (!ce || ie_match_stat(ce, st, 0) != 0)
+        if (is_worktree_entry_modified (ce, st, is_writable))
             status = SYNC_STATUS_SYNCING;
         else
             status = SYNC_STATUS_SYNCED;
@@ -3268,13 +3291,13 @@ update_active_file (SeafRepo *repo,
         SyncStatus status;
         gboolean is_writable;
 
+        is_writable = is_path_writable (repo->id, repo->is_readonly, path);
+
         struct cache_entry *ce = index_name_exists(istate, path, strlen(path), 0);
-        if (!ce || ie_match_stat(ce, st, 0) != 0)
+        if (is_worktree_entry_modified (ce, st, is_writable))
             status = SYNC_STATUS_SYNCING;
         else
             status = SYNC_STATUS_SYNCED;
-
-        is_writable = is_path_writable (repo->id, repo->is_readonly, path);
 
         if (!is_writable && status == SYNC_STATUS_SYNCING)
             seaf_sync_manager_delete_active_path (seaf->sync_mgr,
