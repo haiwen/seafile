@@ -25,7 +25,7 @@
     | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE 
 
 /* Use large buffer to prevent events overflow. */
-#define DIR_WATCH_BUFSIZE 1 << 20 /* 1MB */
+#define DIR_WATCH_BUFSIZE 2 << 20 /* 2MB */
 
 /* Hold the OVERLAPPED struct for asynchronous ReadDirectoryChangesW(), and
    the buf to receive dir change info. */
@@ -517,7 +517,7 @@ process_events (const char *repo_id, RepoWatchInfo *info,
     PFILE_NOTIFY_INFORMATION event;
 
     int offset = 0;
-    while (1) {
+    while (buf_size > offset) {
         event = (PFILE_NOTIFY_INFORMATION)&event_buf[offset];
         offset += event->NextEntryOffset;
 
@@ -610,7 +610,12 @@ wt_monitor_job_win32 (void *vmonitor)
                 DirWatchAux *aux = g_hash_table_lookup (priv->buf_hash,
                                                         (gconstpointer)hTriggered);
 
-                process_events (info->status->repo_id, info, aux->buf, bytesRead);
+                if (bytesRead == 0) {
+                    add_event_to_queue (info->status, WT_EVENT_OVERFLOW, NULL, NULL);
+                    g_atomic_int_set (&info->status->last_changed, (gint)time(NULL));
+                } else {
+                    process_events (info->status->repo_id, info, aux->buf, bytesRead);
+                }
 
                 reset_overlapped(ol);
                 if (!start_watch_dir_change(priv, hTriggered)) {
