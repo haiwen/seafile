@@ -238,16 +238,22 @@ def get_env():
 
     return env
 
+SEAF_CLI_VERSION = ""
+
+def get_user_agent():
+    if SEAF_CLI_VERSION:
+        return "Seaf-cli/%s" % SEAF_CLI_VERSION
+    return "Seaf-cli"
+
 def urlopen(url, data=None, headers=None):
     if data:
         data = urllib.parse.urlencode(data).encode('utf-8')
-    headers = headers or {}
+    headers = dict(headers) if headers else {}
+    headers['User-Agent'] = get_user_agent()
     req = urllib.request.Request(url, data=data, headers=headers)
     resp = urllib.request.urlopen(req)
 
     return resp.read()
-
-SEAF_CLI_VERSION = ""
 
 def randstring(size):
     random.seed(time.time())
