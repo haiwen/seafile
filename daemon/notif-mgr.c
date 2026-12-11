@@ -608,6 +608,7 @@ handle_file_lock (json_t *content)
             type = LOCKED_MANUAL;
 
         seaf_filelock_manager_lock_file (seaf->filelock_mgr, repo_id, path, type);
+        seaf_filelock_manager_update_timestamp (seaf->filelock_mgr, repo_id, (gint64)time(NULL));
     } else if (g_strcmp0 (change_event, "unlocked") == 0) {
         if (seaf_filelock_manager_get_lock_status (seaf->filelock_mgr, repo_id, path) == FILE_NOT_LOCKED) {
             return 0;
@@ -685,20 +686,22 @@ handle_folder_perm (json_t *content)
     perm->permission = g_strdup (permission);
 
     if (g_strcmp0 (type, "user") == 0) {
-        if (g_strcmp0 (change_event, "add") == 0 || g_strcmp0 (change_event, "modify") == 0)
+        if (g_strcmp0 (change_event, "add") == 0 || g_strcmp0 (change_event, "modify") == 0) {
             seaf_repo_manager_update_folder_perm (seaf->repo_mgr, repo_id,
                                                   FOLDER_PERM_TYPE_USER,
                                                   perm);
-        else if (g_strcmp0 (change_event, "del") == 0)
+            seaf_repo_manager_update_folder_perm_timestamp (seaf->repo_mgr, repo_id, (gint64)time(NULL));
+        } else if (g_strcmp0 (change_event, "del") == 0)
             seaf_repo_manager_delete_folder_perm (seaf->repo_mgr, repo_id,
                                                   FOLDER_PERM_TYPE_USER,
                                                   perm);
     } else if (g_strcmp0 (type, "group") == 0) {
-        if (g_strcmp0 (change_event, "add") == 0 || g_strcmp0 (change_event, "modify") == 0)
+        if (g_strcmp0 (change_event, "add") == 0 || g_strcmp0 (change_event, "modify") == 0) {
             seaf_repo_manager_update_folder_perm (seaf->repo_mgr, repo_id,
                                                   FOLDER_PERM_TYPE_GROUP,
                                                   perm);
-        else if (g_strcmp0 (change_event, "del") == 0)
+            seaf_repo_manager_update_folder_perm_timestamp (seaf->repo_mgr, repo_id, (gint64)time(NULL));
+        } else if (g_strcmp0 (change_event, "del") == 0)
             seaf_repo_manager_delete_folder_perm (seaf->repo_mgr, repo_id,
                                                   FOLDER_PERM_TYPE_GROUP,
                                                   perm);
@@ -995,6 +998,8 @@ seaf_notif_manager_subscribe_repo (SeafNotifManager *mgr, SeafRepo *repo)
     pthread_mutex_lock (&server->sub_lock);
     g_hash_table_insert (server->subscriptions, sub_id, sub_id);
     pthread_mutex_unlock (&server->sub_lock);
+
+    seaf_sync_manager_check_locks_and_folder_perms (seaf->sync_mgr, server->server_url);
 
     seaf_debug ("Successfully subscribe repo %s\n", repo_id);
 
