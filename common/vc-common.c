@@ -506,6 +506,9 @@ get_file_modifier_mtime_v1 (const char *repo_id, const char *store_id, int versi
     SeafDirent *dent = NULL;
     int ret = 0;
 
+    *modifier = NULL;
+    *mtime = 0;
+
     commit = seaf_commit_manager_get_commit (seaf->commit_mgr,
                                              repo_id, version,
                                              head);
@@ -580,6 +583,27 @@ get_file_modifier_mtime (const char *repo_id,
                                            modifier, mtime);
 }
 
+static gboolean
+is_valid_conflict_modifier (const char *modifier)
+{
+    const char *p;
+
+    if (!modifier || modifier[0] == '\0')
+        return FALSE;
+
+    for (p = modifier; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f)
+            return FALSE;
+    }
+
+    if (should_ignore_on_checkout(modifier, NULL)) {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 char *
 gen_conflict_path (const char *origin_path,
                    const char *modifier,
@@ -589,23 +613,33 @@ gen_conflict_path (const char *origin_path,
     time_t t = (time_t)mtime;
     char *copy = g_strdup (origin_path);
     GString *conflict_path = g_string_new (NULL);
-    char *dot, *ext;
+    char *dot = NULL, *ext = NULL;
+    char *base_name = NULL;
+    gboolean is_valid_modifier = is_valid_conflict_modifier (modifier);
+
+    if (modifier && modifier[0] != '\0' && !is_valid_modifier) {
+        seaf_warning ("Ignore invalid conflict modifier for %s.\n",
+                      origin_path);
+    }
 
     strftime(time_buf, 64, "%Y-%m-%d-%H-%M-%S", localtime(&t));
 
-    dot = strrchr (copy, '.');
+    base_name = g_path_get_basename (origin_path);
+    if (strrchr (base_name, '.') != NULL) {
+        dot = strrchr (copy, '.');
+    }
 
     if (dot != NULL) {
         *dot = '\0';
         ext = dot + 1;
-        if (modifier)
+        if (is_valid_modifier)
             g_string_printf (conflict_path, "%s (SFConflict %s %s).%s",
                              copy, modifier, time_buf, ext);
         else
             g_string_printf (conflict_path, "%s (SFConflict %s).%s",
                              copy, time_buf, ext);
     } else {
-        if (modifier)
+        if (is_valid_modifier)
             g_string_printf (conflict_path, "%s (SFConflict %s %s)",
                              copy, modifier, time_buf);
         else
@@ -614,6 +648,7 @@ gen_conflict_path (const char *origin_path,
     }
 
     g_free (copy);
+    g_free (base_name);
     return g_string_free (conflict_path, FALSE);
 }
 
@@ -622,8 +657,9 @@ gen_conflict_path_wrapper (const char *repo_id, int version,
                            const char *head, const char *in_repo_path,
                            const char *original_path)
 {
-    char *modifier;
-    gint64 mtime;
+    char *modifier = NULL;
+    gint64 mtime = 0;
+    char *conflict_path;
 
     /* XXX: this function is only used in client, so store_id is always
      * the same as repo_id. This can be changed if it's also called in
@@ -633,5 +669,21 @@ gen_conflict_path_wrapper (const char *repo_id, int version,
                                  &modifier, &mtime) < 0)
         return NULL;
 
-    return gen_conflict_path (original_path, modifier, mtime);
+    conflict_path = gen_conflict_path (original_path, modifier, mtime);
+    g_free (modifier);
+
+    if (conflict_path) {
+        char *orig_dir = g_path_get_dirname (original_path);
+        char *conflict_dir = g_path_get_dirname (conflict_path);
+        if (g_strcmp0 (orig_dir, conflict_dir) != 0) {
+            seaf_warning ("Conflict path %s is not in the same directory as %s.\n",
+                          conflict_path, original_path);
+            g_free (conflict_path);
+            conflict_path = NULL;
+        }
+        g_free (orig_dir);
+        g_free (conflict_dir);
+    }
+
+    return conflict_path;
 }
