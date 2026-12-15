@@ -597,6 +597,10 @@ is_valid_conflict_modifier (const char *modifier)
             return FALSE;
     }
 
+    if (should_ignore_on_checkout(modifier, NULL)) {
+        return FALSE;
+    }
+
     return TRUE;
 }
 
@@ -609,7 +613,8 @@ gen_conflict_path (const char *origin_path,
     time_t t = (time_t)mtime;
     char *copy = g_strdup (origin_path);
     GString *conflict_path = g_string_new (NULL);
-    char *dot, *ext;
+    char *dot = NULL, *ext = NULL;
+    char *base_name = NULL;
     gboolean is_valid_modifier = is_valid_conflict_modifier (modifier);
 
     if (modifier && modifier[0] != '\0' && !is_valid_modifier) {
@@ -619,7 +624,10 @@ gen_conflict_path (const char *origin_path,
 
     strftime(time_buf, 64, "%Y-%m-%d-%H-%M-%S", localtime(&t));
 
-    dot = strrchr (copy, '.');
+    base_name = g_path_get_basename (origin_path);
+    if (strrchr (base_name, '.') != NULL) {
+        dot = strrchr (copy, '.');
+    }
 
     if (dot != NULL) {
         *dot = '\0';
@@ -640,6 +648,7 @@ gen_conflict_path (const char *origin_path,
     }
 
     g_free (copy);
+    g_free (base_name);
     return g_string_free (conflict_path, FALSE);
 }
 
