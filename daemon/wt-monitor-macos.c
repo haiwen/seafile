@@ -258,19 +258,12 @@ add_event_to_queue (WTStatus *status,
 
     seaf_debug ("Adding event: %s, %s %s\n", name, path, new_path?new_path:"");
 
-    pthread_mutex_lock (&status->q_lock);
-    g_queue_push_tail (status->event_q, event);
-    pthread_mutex_unlock (&status->q_lock);
+    if (wt_status_push_event (status, event) == WT_PUSH_OVERFLOW)
+        seaf_warning ("[wt mon] Event queue of repo %.8s is full, "
+                      "dropping events until a full rescan.\n", status->repo_id);
 
-    if (type == WT_EVENT_CREATE_OR_UPDATE) {
-        pthread_mutex_lock (&status->ap_q_lock);
-
-        char *last = g_queue_peek_tail (status->active_paths);
-        if (!last || strcmp(last, path) != 0)
-            g_queue_push_tail (status->active_paths, g_strdup(path));
-
-        pthread_mutex_unlock (&status->ap_q_lock);
-    }
+    if (type == WT_EVENT_CREATE_OR_UPDATE)
+        wt_status_push_active_path (status, path);
 }
 
 static void

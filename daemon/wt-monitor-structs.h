@@ -24,6 +24,13 @@ typedef struct WTEvent {
      * this queue so that we don't have to rescan the dir from beginning.
      */
     GQueue *remain_files;
+
+    /* Queue budget accounting: bytes charged to *ledger while queued.
+     * wt_event_free refunds them, so events borrowed by repo-mgr stay counted
+     * until freed. NULL for events never pushed via wt_status_push_event.
+     */
+    gint charge;
+    gint *ledger;
 } WTEvent;
 
 WTEvent *wt_event_new (int type, const char *path, const char *new_path);
@@ -52,7 +59,40 @@ typedef struct WTStatus {
      */
     pthread_mutex_t ap_q_lock;
     GQueue *active_paths;
+
+    /* Backpressure budgets, see wt_status_push_event. */
+    guint       event_count_limit;
+    gint        event_bytes_limit;
+    gint        event_bytes;        /* atomic: refunded by wt_event_free */
+    guint       ap_count_limit;
+    gint        ap_bytes_limit;
+    gint        ap_bytes;           /* under ap_q_lock */
 } WTStatus;
+
+/* Defaults per library. Worst case pending memory is about the byte limits. */
+#define WT_EVENT_COUNT_LIMIT 100000
+#define WT_EVENT_BYTES_LIMIT (32 * 1024 * 1024)
+#define WT_AP_COUNT_LIMIT 50000
+#define WT_AP_BYTES_LIMIT (8 * 1024 * 1024)
+/* How far back from the tail to look for a duplicate pending path. */
+#define WT_COALESCE_WINDOW 16
+
+typedef enum WTPushResult {
+    WT_PUSH_QUEUED = 0,
+    WT_PUSH_COALESCED,          /* an equivalent entry is already pending */
+    WT_PUSH_OVERFLOW,           /* budget hit: OVERFLOW queued instead */
+    WT_PUSH_DROPPED,            /* covered by a pending OVERFLOW rescan, or ap budget hit */
+} WTPushResult;
+
+/* Takes ownership of event (freed unless queued). Never touches events that
+ * are not in the queue, and never frees queued ones.
+ */
+WTPushResult wt_status_push_event (WTStatus *status, WTEvent *event);
+
+/* Copies path. Active paths only drive the pre-upload "syncing" status, so
+ * over budget they are dropped; upload recomputes statuses from the diff.
+ */
+WTPushResult wt_status_push_active_path (WTStatus *status, const char *path);
 
 WTStatus *create_wt_status (const char *repo_id);
 
