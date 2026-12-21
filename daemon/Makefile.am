@@ -24,7 +24,7 @@ endif
 bin_PROGRAMS = seaf-daemon
 
 noinst_HEADERS = \
-	dir-ancestry.h \
+	change-burst.h dir-ancestry.h \
 	job-mgr.h \
 	timer.h \
 	cevent.h \
@@ -105,7 +105,9 @@ seaf_daemon_LDADD = $(top_builddir)/lib/libseafile_common.la \
 seaf_daemon_LDFLAGS = @CONSOLE@
 
 if !WIN32
-check_PROGRAMS = test-dir-ancestry
+check_PROGRAMS = test-dir-ancestry test-change-burst
+test_change_burst_SOURCES = test-change-burst.c
+test_change_burst_LDADD = @GLIB2_LIBS@
 TESTS = $(check_PROGRAMS)
 test_dir_ancestry_SOURCES = test-dir-ancestry.c
 test_dir_ancestry_LDADD = @GLIB2_LIBS@

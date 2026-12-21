@@ -10,6 +10,7 @@ struct _ChangeSetDir;
 
 struct _ChangeSet {
     char repo_id[37];
+    struct _SeafRepo *activity_repo; /* borrowed during incremental indexing */
     /* A partial tree for all changed directories. */
     struct _ChangeSetDir *tree_root;
     /* Used to match case conflict paths. */

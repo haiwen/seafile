@@ -103,6 +103,7 @@ struct _SeafRepo {
 
     /* Detected file change set during indexing.
      * Added to here to avoid passing additional arguments. */
+    struct ChangeBurst *change_burst;
     struct _ChangeSet *changeset;
 
     /* Non-zero if periodic sync is set for this repo. */

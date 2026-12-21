@@ -1197,6 +1197,7 @@ seaf_repo_free (SeafRepo *repo)
 {
     if (repo->head) seaf_branch_unref (repo->head);
 
+    g_free (repo->change_burst);
     g_free (repo->name);
     g_free (repo->desc);
     g_free (repo->category);
@@ -4738,6 +4739,8 @@ seaf_repo_index_commit (SeafRepo *repo,
     }
 
     repo->changeset = changeset;
+    if (!is_initial_commit && !is_force_commit)
+        changeset->activity_repo = repo;
 
     if (index_add (repo, &istate, is_force_commit, &event_list) < 0) {
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Failed to add");
