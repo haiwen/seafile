@@ -24,7 +24,7 @@ endif
 bin_PROGRAMS = seaf-daemon
 
 noinst_HEADERS = \
-	dir-ancestry.h \
+	dir-ancestry.h path-ancestry.h \
 	job-mgr.h \
 	timer.h \
 	cevent.h \

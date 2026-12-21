@@ -284,6 +284,7 @@ AC_CONFIG_FILES(
     common/cdc/Makefile
     common/index/Makefile
     daemon/Makefile
+    tests/traversal/Makefile
     app/Makefile
     doc/Makefile
     python/Makefile
