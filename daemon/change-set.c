@@ -605,8 +605,12 @@ add_to_changeset (ChangeSet *changeset,
 {
     apply_to_tree (changeset,
                    status, sha1, st, modifier, path, new_path);
-    if (changeset->activity_repo && status == DIFF_STATUS_ADDED)
-        record_file_change (changeset->activity_repo, path, changeset->quiet_scan);
+    /* Renames and new folders count too, or a mass rename would skip the hold. */
+    if (changeset->activity_repo &&
+        (status == DIFF_STATUS_ADDED || status == DIFF_STATUS_DIR_ADDED ||
+         status == DIFF_STATUS_RENAMED))
+        record_file_change (changeset->activity_repo, new_path ? new_path : path,
+                            changeset->quiet_scan);
 }
 
 static void

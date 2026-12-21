@@ -63,10 +63,30 @@ directories for -c (including logs/), -d and -w.
 * An incremental indexing burst of 1,000 added or updated files in 30 seconds
   emits one sync.change_burst message per library with a five-minute cooldown.
   This counts index changes, not distinct paths. Initial and forced commits
-  bypass the detector. It does not stop uploads.
+  bypass the detector. Renames and new folders count too.
+* 10,000 indexed changes within a minute hold the upload of that exact
+  snapshot until it is approved (tray: Review held uploads). The hold
+  survives restarts. A pass that commits nothing drops its hold.
+* Directory symlinks back to the library or any enclosing folder are never
+  followed, including when a scan starts in a subfolder.
+* On macOS, libraries under a symlinked path (such as /tmp) are watched by
+  their resolved path. FSEvents subfolder rescans scan only that subfolder.
 * Ignore a folder adds a relative rule to seafile-ignore.txt. This file may sync
   across machines. Verify any previously tracked files separately on a test server.
 * On POSIX, an ignored directory has one status entry. Check badges after
   changing rules on previously synced folders, particularly cached child entries.
 * Each daemon log rotates at 10 MiB with four backups. Rotation is checked
   after writes, periodically for direct writers. Legacy logs are left alone.
+* Tray: Pause syncing for 15 minutes, 1 hour or until 08:00 tomorrow.
+  Review last burst opens Manage exclusions with a suggested rule; nothing
+  is saved until you click Save.
+* CLI: `seaf-cli pause [--for 30m]`, `resume`, `explain <path>`, `doctor`.
+  Unit tests: `python3 -B -m unittest discover -s tests/cli`.
+
+## End-to-end test
+
+`tests/disposable/run.py` starts a throwaway Seafile CE server in Docker and a
+copied daemon with its own HOME, then checks upload, ignore rules, the symlink
+cycle guard, edits, deletes and downloads. Only containers labelled with the
+run id are created and removed. Use `--host-redis` to cache in a temporary
+local redis-server when the memcached image is unavailable.

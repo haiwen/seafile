@@ -1763,9 +1763,8 @@ add_file (const char *repo_id,
                               path,
                               NULL);
         }
-    } else {
+    } else if (wt_defer_path (*remain_files, path)) {
         *total_size += (gint64)(st->st_size);
-        wt_defer_path (*remain_files, path);
     }
 
     if (ret < 0) {
@@ -2039,7 +2038,11 @@ add_recursive (const char *repo_id,
             .options = options,
         };
 
-        add_dir_recursive (path, full_path, &st, &params, FALSE, NULL);
+        DirAncestor *frames = NULL;
+        const DirAncestor *parent = path[0] ?
+            enclosing_directories (worktree, path, &frames) : NULL;
+        add_dir_recursive (path, full_path, &st, &params, FALSE, parent);
+        free (frames);
     }
 
     g_free (full_path);
@@ -2411,6 +2414,11 @@ remove_deleted (struct index_state *istate, const char *worktree, const char *pr
     for (i = 0; i < istate->cache_nr; ++i) {
         ce = ce_array[i];
 
+        /* Cheapest check first: subfolder rescans walk the whole index. */
+        if (prefix[0] != 0 && strcmp (ce->name, prefix) != 0 &&
+            strncmp (ce->name, full_prefix, len) != 0)
+            continue;
+
         if (!is_path_writable (repo_id, is_repo_ro, ce->name))
             continue;
 
@@ -2419,10 +2427,6 @@ remove_deleted (struct index_state *istate, const char *worktree, const char *pr
             seaf_debug ("Remove deleted: %s is locked on server, ignore.\n", ce->name);
             continue;
         }
-
-        if (prefix[0] != 0 && strcmp (ce->name, prefix) != 0 &&
-            strncmp (ce->name, full_prefix, len) != 0)
-            continue;
 
         snprintf (path, SEAF_PATH_MAX, "%s/%s", worktree, ce->name);
         not_exist = FALSE;
@@ -3032,6 +3036,13 @@ scan_subtree_for_deletion (const char *repo_id,
 }
 #endif
 
+static void
+end_multipart_upload (SeafRepo *repo)
+{
+    SyncInfo *info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
+    info->end_multipart_upload = TRUE;
+}
+
 /* Return TRUE if the caller should stop processing next event. */
 static gboolean
 handle_add_files (SeafRepo *repo, struct index_state *istate,
@@ -3070,6 +3081,8 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
             if (remain_files) {
                 if (g_queue_get_length (remain_files) == 0) {
                     g_queue_free (remain_files);
+                    if (event->replay)
+                        end_multipart_upload (repo);
                     wt_event_free (event);
                     return TRUE;
                 }
@@ -3087,8 +3100,14 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
                 if (!info->multipart_upload) {
                     info->multipart_upload = TRUE;
                     info->total_bytes = *total_size;
+                } else if (event->replay) {
+                    /* Each replay sees only part of what is left. */
+                    info->total_bytes = MAX (info->total_bytes,
+                                             info->uploaded_bytes + *total_size);
                 }
             } else {
+                if (event->replay)
+                    end_multipart_upload (repo);
                 wt_event_free (event);
             }
 
@@ -3105,16 +3124,15 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
                  * the updated index. No unbounded list of remaining paths. */
                 g_queue_free (event->remain_files);
                 event->remain_files = NULL;
-                info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
-                info->end_multipart_upload = TRUE;
+                /* Keep the multipart upload going: the replay ends it. */
+                event->replay = TRUE;
             }
             pthread_mutex_lock (&status->q_lock);
             g_queue_push_head (status->event_q, event);
             pthread_mutex_unlock (&status->q_lock);
             return TRUE;
         } else {
-            info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
-            info->end_multipart_upload = TRUE;
+            end_multipart_upload (repo);
             wt_event_free (event);
             return TRUE;
         }
@@ -3580,8 +3598,12 @@ process_active_path (SeafRepo *repo, const char *path,
 #ifdef WIN32
         update_active_path_recursive (repo, path, istate, ignore_list, ignored);
 #else
+        DirAncestor *frames = NULL;
+        const DirAncestor *parent = path[0] ?
+            enclosing_directories (repo->worktree, path, &frames) : NULL;
         update_active_path_recursive (repo, path, istate, ignore_list, ignored,
-                                      &st, NULL);
+                                      &st, parent);
+        free (frames);
 #endif
     }
 
@@ -4396,8 +4418,12 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             */
             if (!event->remain_files && next_event &&
                 next_event->ev_type == event->ev_type &&
-                strcmp (next_event->path, event->path) == 0)
+                strcmp (next_event->path, event->path) == 0) {
+                /* The later event inherits the duty to end a multipart upload. */
+                next_event->replay |= event->replay;
+                event->replay = FALSE;
                 break;
+            }
 
             if (is_ignore_file_path (event->path)) {
                 if (seaf_wt_monitor_refresh_repo (seaf->wt_monitor, repo->id) < 0) {
@@ -4452,6 +4478,10 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
 
             break;
         case WT_EVENT_SCAN_DIR:
+            /* Root scans remove deleted entries in add_path_to_index. */
+            if (event->path[0] != 0 && !event->remain_files && !event->replay)
+                remove_deleted (istate, repo->worktree, event->path, ignore_list,
+                                fset, repo->id, repo->is_readonly, repo->changeset);
             if (handle_add_files (repo, istate, crypt, ignore_list,
                                   fset,
                                   status, event,
@@ -4558,6 +4588,11 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             wt_event_free (event);
             goto out;
         }
+
+        /* A multipart event dropped or finished here must still end the
+         * upload, or every empty commit would chain another one. */
+        if (event->remain_files || event->replay)
+            end_multipart_upload (repo);
 
         if (event == last_event) {
             wt_event_free (event);
@@ -4794,8 +4829,10 @@ seaf_repo_index_commit (SeafRepo *repo,
         goto out;
     }
 
-    if (!istate.cache_changed)
+    if (!istate.cache_changed) {
+        change_burst_drop_hold (repo->change_burst);
         goto out;
+    }
 
     new_root_id = commit_tree_from_changeset (changeset);
     if (!new_root_id) {
@@ -4824,6 +4861,7 @@ seaf_repo_index_commit (SeafRepo *repo,
             compare_index_changeset (&istate, changeset);
 
         update_index (&istate, index_path);
+        change_burst_drop_hold (repo->change_burst);
         goto out;
     }
 
@@ -8120,8 +8158,13 @@ load_repo (SeafRepoManager *manager, const char *repo_id)
 
     char *value;
 
-    if (repo->head && seaf_repo_upload_held (repo, repo->head->commit_id) == 1)
-        g_atomic_int_set (&repo->upload_held, TRUE);
+    if (repo->head) {
+        pthread_mutex_lock (&manager->priv->db_lock);
+        upload_hold_prune (manager->priv->db, repo->id, repo->head->commit_id);
+        pthread_mutex_unlock (&manager->priv->db_lock);
+        if (seaf_repo_upload_held (repo, repo->head->commit_id) == 1)
+            g_atomic_int_set (&repo->upload_held, TRUE);
+    }
 
     value = load_repo_property (manager, repo->id, REPO_AUTO_SYNC);
     if (g_strcmp0(value, "false") == 0) {

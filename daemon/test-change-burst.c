@@ -17,6 +17,20 @@ test_holds (void)
     g_assert_true (slow.hold);
     change_burst_record (&fast, 2 * BURST_COOLDOWN);
     g_assert_true (fast.hold);
+    /* Without a hold, an empty pass keeps the window counting. */
+    ChangeBurst counting = {0};
+    for (int i = 0; i < UPLOAD_HOLD_LIMIT / 2; ++i)
+        change_burst_record (&counting, i);
+    change_burst_drop_hold (&counting);
+    for (int i = 0; i < UPLOAD_HOLD_LIMIT / 2; ++i)
+        change_burst_record (&counting, i);
+    g_assert_true (counting.hold);
+    /* A pass that commits nothing forgets the hold and its window. */
+    change_burst_drop_hold (&fast);
+    change_burst_drop_hold (NULL);
+    g_assert_false (fast.hold);
+    change_burst_record (&fast, 3 * BURST_COOLDOWN);
+    g_assert_false (fast.hold);
 
     sqlite3 *db = NULL;
     g_assert_cmpint (sqlite3_open (":memory:", &db), ==, SQLITE_OK);
@@ -32,6 +46,13 @@ test_holds (void)
     g_assert_false (upload_hold_release (db, "Dev", "second"));
     g_assert_cmpint (upload_hold_query (db, "Dev", "second"), ==, 0);
     g_assert_cmpint (upload_hold_query (db, "Other", "second"), ==, 1);
+    upload_hold_prune (db, "Other", "head");
+    g_assert_cmpint (upload_hold_query (db, "Other", "second"), ==, 0);
+    g_assert_cmpint (sqlite3_exec (db,
+        "INSERT INTO RepoProperty VALUES ('Other', 'upload-hold', 'head');",
+        NULL, NULL, NULL), ==, SQLITE_OK);
+    upload_hold_prune (db, "Other", "head");
+    g_assert_cmpint (upload_hold_query (db, "Other", "head"), ==, 1);
     g_assert_cmpint (sqlite3_close (db), ==, SQLITE_OK);
 }
 

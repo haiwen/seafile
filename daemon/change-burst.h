@@ -49,4 +49,15 @@ change_burst_record (ChangeBurst *burst, gint64 now)
     return TRUE;
 }
 
+/* The changes that tripped the hold produced no commit, e.g. created and
+ * deleted within one pass. Don't let them hold a later, unrelated commit. */
+static inline void
+change_burst_drop_hold (ChangeBurst *burst)
+{
+    if (burst && burst->hold) {
+        burst->hold = FALSE;
+        burst->recent_count = 0;
+    }
+}
+
 #endif

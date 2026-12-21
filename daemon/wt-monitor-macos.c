@@ -73,7 +73,14 @@ create_repo_watch_info (const char *repo_id, const char *worktree)
 
     RepoWatchInfo *info = g_new0 (RepoWatchInfo, 1);
     info->status = status;
-    info->worktree = g_strdup(worktree);
+    /* FSEvents reports resolved paths (/tmp is /private/tmp), and event paths
+     * are made relative by stripping this prefix. */
+    char *real = realpath (worktree, NULL);
+    /* realpath returns the on-disk (often NFD) form; event paths are NFC. */
+    info->worktree = g_utf8_normalize (real ? real : worktree, -1, G_NORMALIZE_NFC);
+    if (!info->worktree)
+        info->worktree = g_strdup (worktree);
+    free (real);
     info->rename_info = g_new0 (RenameInfo, 1);
 
     return info;
@@ -388,6 +395,28 @@ process_one_event (const char* eventPath,
 }
 #endif
 
+/* Path relative to worktree (NFC, no trailing slash), or NULL if outside it. */
+static char *
+relative_event_path (const char *worktree, const char *event_path)
+{
+    char *nfc = g_utf8_normalize (event_path, -1, G_NORMALIZE_NFC);
+    char *wt = g_utf8_normalize (worktree, -1, G_NORMALIZE_NFC);
+    char *ret = NULL;
+    size_t n = wt ? strlen (wt) : 0;
+    if (nfc && wt && strncmp (nfc, wt, n) == 0 && (nfc[n] == '/' || nfc[n] == 0)) {
+        const char *rel = nfc + n;
+        while (*rel == '/')
+            rel++;
+        ret = g_strdup (rel);
+        size_t len = strlen (ret);
+        while (len > 0 && ret[len - 1] == '/')
+            ret[--len] = 0;
+    }
+    g_free (nfc);
+    g_free (wt);
+    return ret;
+}
+
 static void
 stream_callback (ConstFSEventStreamRef streamRef,
                       void *clientCallBackInfo,
@@ -412,8 +441,20 @@ stream_callback (ConstFSEventStreamRef streamRef,
         seaf_debug("%ld Change %llu in %s, flags %x\n", (long)CFRunLoopGetCurrent(),
                    eventIds[i], paths[i], eventFlags[i]);
         if (eventFlags[i] & kFSEventStreamEventFlagMustScanSubDirs) {
+            /* Coalesced events for one subtree only need that subtree scanned.
+             * Dropped events, a half-seen rename, or anything we can't place
+             * rescan the library. */
+            char *sub = NULL;
+            if (!info->rename_info->processing &&
+                !(eventFlags[i] & (kFSEventStreamEventFlagUserDropped |
+                                   kFSEventStreamEventFlagKernelDropped)))
+                sub = relative_event_path (info->worktree, paths[i]);
             unset_rename_processing_state (info->rename_info);
-            add_event_to_queue (info->status, WT_EVENT_OVERFLOW, "", NULL);
+            if (sub && sub[0] != 0)
+                add_event_to_queue (info->status, WT_EVENT_SCAN_DIR, sub, NULL);
+            else
+                add_event_to_queue (info->status, WT_EVENT_OVERFLOW, "", NULL);
+            g_free (sub);
             g_atomic_int_set (&info->status->last_changed, (gint)time(NULL));
             continue;
         }

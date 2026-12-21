@@ -24,6 +24,8 @@ typedef struct WTEvent {
      * this queue so that we don't have to rescan the dir from beginning.
      */
     GQueue *remain_files;
+    /* The directory is revisited because its deferred list was capped. */
+    gboolean replay;
 
     /* Queue budget accounting: bytes charged to *ledger while queued.
      * wt_event_free refunds them, so events borrowed by repo-mgr stay counted
@@ -72,13 +74,17 @@ typedef struct WTStatus {
 /* A null tail records that the original directory must be visited again
  * after this bounded batch. The queued paths themselves are never null. */
 #define WT_DEFERRED_LIMIT 8192
-static inline void
+/* Returns TRUE only if path itself was queued. */
+static inline gboolean
 wt_defer_path (GQueue *paths, const char *path)
 {
-    if (paths->length < WT_DEFERRED_LIMIT)
+    if (paths->length < WT_DEFERRED_LIMIT) {
         g_queue_push_tail (paths, g_strdup (path));
-    else if (paths->length == WT_DEFERRED_LIMIT)
+        return TRUE;
+    }
+    if (paths->length == WT_DEFERRED_LIMIT)
         g_queue_push_tail (paths, NULL);
+    return FALSE;
 }
 
 /* Defaults per library. Worst case pending memory is about the byte limits. */

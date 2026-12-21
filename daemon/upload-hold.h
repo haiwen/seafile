@@ -47,4 +47,19 @@ upload_hold_release (sqlite3 *db, const char *repo_id, const char *commit_id)
     return ok;
 }
 
+/* A hold row naming anything but the head can't block an upload, e.g. after
+ * a crash between saving the hold and moving the branch. Drop it. */
+static inline void
+upload_hold_prune (sqlite3 *db, const char *repo_id, const char *head_id)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2 (db, "DELETE FROM RepoProperty WHERE repo_id=? "
+                            "AND key='" UPLOAD_HOLD_KEY "' AND value<>?",
+                            -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text (stmt, 1, repo_id, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text (stmt, 2, head_id, -1, SQLITE_STATIC) == SQLITE_OK)
+        sqlite3_step (stmt);
+    sqlite3_finalize (stmt);
+}
+
 #endif
