@@ -3,6 +3,7 @@
 #include "common.h"
 
 #include <stdio.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <pthread.h>
 
@@ -177,15 +178,33 @@ shift_log_files (const char *path)
 static void
 rotate_open_log (const char *path, FILE **fpp)
 {
+#ifndef WIN32
+    /* curl may retain this stream. Swap descriptors under the stream lock
+     * so a failed reopen never leaves curl with a closed FILE pointer. */
+    FILE *fp = *fpp;
+    flockfile (fp);
+    fflush (fp);
+    shift_log_files (path);
+    int fd = open (path, O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0600);
+    if (fd >= 0) {
+        if (dup2 (fd, fileno (fp)) < 0)
+            fprintf (stderr, "Failed to switch log %s: %s\n", path, strerror(errno));
+        close (fd);
+    } else {
+        /* A read-only directory may still have a writable log. Never open
+         * the pathname for truncation after a failed rename. */
+        if (ftruncate (fileno (fp), 0) < 0)
+            fprintf (stderr, "Failed to rotate log %s: %s\n", path, strerror(errno));
+    }
+    fseek (fp, 0, SEEK_END);
+    funlockfile (fp);
+#else
     const char *mode = "a+";
-
-#ifdef WIN32
     /* Windows can't rename an open file: park the stream on NUL first. */
     if (!freopen ("NUL", "a", *fpp)) {
         *fpp = NULL;
         return;
     }
-#endif
     shift_log_files (path);
     /* If the current file could not be moved, truncate it so the log stays bounded. */
     if (g_file_test (path, G_FILE_TEST_EXISTS))
@@ -193,6 +212,7 @@ rotate_open_log (const char *path, FILE **fpp)
     *fpp = freopen (path, mode, *fpp);
     if (*fpp == NULL)
         fprintf (stderr, "Failed to reopen log file %s: %s\n", path, strerror(errno));
+#endif
 }
 
 static gboolean
@@ -229,18 +249,6 @@ rotate_at_startup (const char *path)
 
     if (seaf_stat (path, &st) >= 0 && st.st_size >= max_log_size)
         shift_log_files (path);
-}
-
-static void
-remove_legacy_log (const char *path, const char *old_name)
-{
-    char *dirname = g_path_get_dirname (path);
-    char *old = g_build_filename (dirname, old_name, NULL);
-
-    /* The previous scheme kept one big x-old.log; it doesn't count toward MAX_LOG_FILES. */
-    g_unlink (old);
-    g_free (dirname);
-    g_free (old);
 }
 
 static void
@@ -315,7 +323,6 @@ seafile_log_init (const char *_logfile, const char *ccnet_debug_level_str,
     }
     else {
         logfile = ccnet_expand_path(_logfile);
-        remove_legacy_log (logfile, "seafile-old.log");
         rotate_at_startup (logfile);
         if ((logfp = g_fopen (logfile, "a+")) == NULL) {
             seaf_message ("Failed to open file %s\n", logfile);
@@ -434,7 +441,6 @@ int
 seafile_event_log_init (const char *_logfile)
 {
     eventfile = ccnet_expand_path(_logfile);
-    remove_legacy_log (eventfile, "events-old.log");
     rotate_at_startup (eventfile);
 
     if ((eventfp = g_fopen (eventfile, "a+")) == NULL) {
@@ -495,6 +501,7 @@ seafile_log_rotate_start ()
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
     int rc = pthread_create (&tid, &attr, log_rotate, NULL);
+    pthread_attr_destroy (&attr);
     if (rc != 0) {
         seaf_warning ("Failed to start log rotate thread: %s\n", strerror(rc));
         return -1;
