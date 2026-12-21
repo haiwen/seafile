@@ -30,6 +30,7 @@
 #include "index/cache-tree.h"
 #include "diff-simple.h"
 #include "change-set.h"
+#include "change-burst.h"
 
 #include "db.h"
 
@@ -103,7 +104,7 @@ static void seaf_repo_manager_del_repo_property (SeafRepoManager *manager,
                                                  const char *repo_id);
 
 static int save_branch_repo_map (SeafRepoManager *manager, SeafBranch *branch);
-static void save_repo_property (SeafRepoManager *manager,
+static int save_repo_property (SeafRepoManager *manager,
                                 const char *repo_id,
                                 const char *key, const char *value);
 
@@ -4610,6 +4611,17 @@ commit_tree (SeafRepo *repo, const char *root_id,
     if (seaf_commit_manager_add_commit (seaf->commit_mgr, commit) < 0)
         return -1;
 
+    /* Record the gate before this snapshot can become uploadable, including
+     * after a crash between saving the local branch and starting HTTP. */
+    if (repo->change_burst && repo->change_burst->hold) {
+        if (save_repo_property (repo->manager, repo->id, UPLOAD_HOLD_KEY,
+                                commit->commit_id) < 0) {
+            seaf_commit_unref (commit);
+            return -1;
+        }
+        g_atomic_int_set (&repo->upload_held, TRUE);
+        g_clear_pointer (&repo->change_burst, g_free);
+    }
     seaf_branch_set_commit (repo->head, commit->commit_id);
     seaf_branch_manager_update_branch (seaf->branch_mgr, repo->head);
 
@@ -4744,8 +4756,9 @@ seaf_repo_index_commit (SeafRepo *repo,
     }
 
     repo->changeset = changeset;
-    if (!is_initial_commit && !is_force_commit)
-        changeset->activity_repo = repo;
+    /* A startup or manual scan can also pick up a large unattended build. */
+    changeset->activity_repo = repo;
+    changeset->quiet_scan = is_initial_commit || is_force_commit;
 
     if (index_add (repo, &istate, is_force_commit, &event_list) < 0) {
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Failed to add");
@@ -4817,6 +4830,7 @@ out:
     g_free (desc);
     seaf_commit_unref (head);
     g_free (new_root_id);
+    repo->changeset = NULL;
     changeset_free (changeset);
     g_list_free_full (diff_results, (GDestroyNotify)diff_entry_free);
     discard_index (&istate);
@@ -8077,6 +8091,9 @@ load_repo (SeafRepoManager *manager, const char *repo_id)
 
     char *value;
 
+    if (repo->head && seaf_repo_upload_held (repo, repo->head->commit_id) == 1)
+        g_atomic_int_set (&repo->upload_held, TRUE);
+
     value = load_repo_property (manager, repo->id, REPO_AUTO_SYNC);
     if (g_strcmp0(value, "false") == 0) {
         repo->auto_sync = 0;
@@ -8336,11 +8353,12 @@ load_repos (SeafRepoManager *manager, const char *seaf_dir)
     }
 }
 
-static void
+static int
 save_repo_property (SeafRepoManager *manager,
                     const char *repo_id,
                     const char *key, const char *value)
 {
+    int rc;
     sqlite3 *db = manager->priv->db;
 
     pthread_mutex_lock (&manager->priv->db_lock);
@@ -8349,13 +8367,13 @@ save_repo_property (SeafRepoManager *manager,
                                     "SELECT repo_id FROM RepoProperty WHERE repo_id=? AND key=?",
                                     2, "string", repo_id,
                                     "string", key)) {
-        sqlite_query_exec (db,
+        rc = sqlite_query_exec (db,
                            "UPDATE RepoProperty SET value=? WHERE repo_id=? and key=?",
                            3, "string", value,
                            "string", repo_id,
                            "string", key);
     } else {
-        sqlite_query_exec (db,
+        rc = sqlite_query_exec (db,
                            "INSERT INTO RepoProperty VALUES (?, ?, ?)",
                            3, "string", repo_id,
                            "string", key,
@@ -8363,6 +8381,17 @@ save_repo_property (SeafRepoManager *manager,
     }
 
     pthread_mutex_unlock (&manager->priv->db_lock);
+    return rc;
+}
+
+int
+seaf_repo_upload_held (SeafRepo *repo, const char *commit_id)
+{
+    SeafRepoManagerPriv *priv = repo->manager->priv;
+    pthread_mutex_lock (&priv->db_lock);
+    int held = upload_hold_query (priv->db, repo->id, commit_id);
+    pthread_mutex_unlock (&priv->db_lock);
+    return held;
 }
 
 int
@@ -8376,6 +8405,18 @@ seaf_repo_manager_set_repo_property (SeafRepoManager *manager,
     repo = seaf_repo_manager_get_repo (manager, repo_id);
     if (!repo)
         return -1;
+
+    if (strcmp (key, UPLOAD_HOLD_KEY) == 0)
+        return -1;
+    if (strcmp (key, UPLOAD_RELEASE_KEY) == 0) {
+        sqlite3 *db = manager->priv->db;
+        pthread_mutex_lock (&manager->priv->db_lock);
+        gboolean released = upload_hold_release (db, repo_id, value);
+        pthread_mutex_unlock (&manager->priv->db_lock);
+        if (released)
+            g_atomic_int_set (&repo->upload_held, FALSE);
+        return released ? 0 : -1;
+    }
 
     if (strcmp(key, REPO_AUTO_SYNC) == 0) {
         if (!seaf->started) {

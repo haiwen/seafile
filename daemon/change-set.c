@@ -572,11 +572,11 @@ apply_to_tree (ChangeSet *changeset,
 }
 
 static void
-record_file_change (SeafRepo *repo, const char *path)
+record_file_change (SeafRepo *repo, const char *path, gboolean quiet)
 {
     if (!repo->change_burst)
         repo->change_burst = g_new0 (ChangeBurst, 1);
-    if (!change_burst_record (repo->change_burst, g_get_monotonic_time ()))
+    if (!change_burst_record (repo->change_burst, g_get_monotonic_time ()) || quiet)
         return;
 
     char *folder = g_path_get_dirname (path);
@@ -606,7 +606,7 @@ add_to_changeset (ChangeSet *changeset,
     apply_to_tree (changeset,
                    status, sha1, st, modifier, path, new_path);
     if (changeset->activity_repo && status == DIFF_STATUS_ADDED)
-        record_file_change (changeset->activity_repo, path);
+        record_file_change (changeset->activity_repo, path, changeset->quiet_scan);
 }
 
 static void

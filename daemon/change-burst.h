@@ -2,6 +2,7 @@
 #define SEAF_CHANGE_BURST_H
 
 #include <glib.h>
+#include "upload-hold.h"
 
 #define BURST_LIMIT 1000
 #define BURST_WINDOW (30 * G_USEC_PER_SEC)
@@ -10,6 +11,10 @@
 /* Per library, owned by the indexing worker. Keep timestamps only, never paths. */
 typedef struct ChangeBurst {
     gint64 times[BURST_LIMIT];
+    gint64 recent[UPLOAD_HOLD_LIMIT];
+    guint recent_next;
+    guint recent_count;
+    gboolean hold;
     gint64 muted_until;
     guint next;
     guint count;
@@ -18,6 +23,16 @@ typedef struct ChangeBurst {
 static inline gboolean
 change_burst_record (ChangeBurst *burst, gint64 now)
 {
+    /* Warning cooldown must never suppress the upload gate. */
+    if (!burst->hold) {
+        burst->recent[burst->recent_next] = now;
+        burst->recent_next = (burst->recent_next + 1) % UPLOAD_HOLD_LIMIT;
+        if (burst->recent_count < UPLOAD_HOLD_LIMIT)
+            ++burst->recent_count;
+        if (burst->recent_count == UPLOAD_HOLD_LIMIT &&
+            now - burst->recent[burst->recent_next] <= UPLOAD_HOLD_WINDOW)
+            burst->hold = TRUE;
+    }
     if (now < burst->muted_until)
         return FALSE;
 

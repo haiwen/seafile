@@ -404,6 +404,10 @@ seafile_get_repo_sync_task (const char *repo_id, GError **error)
         return (GObject *)s_task;
     }
 
+    if (g_atomic_int_get (&repo->upload_held))
+        return g_object_new (SEAFILE_TYPE_SYNC_TASK,
+                             "state", "upload held", "repo_id", repo_id, NULL);
+
     SyncInfo *info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo_id);
     if (!info || !info->current_task)
         return NULL;

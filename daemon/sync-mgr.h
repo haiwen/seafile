@@ -36,6 +36,7 @@ struct _SyncInfo {
 
     gint       sync_perm_err_cnt;
     gboolean   del_confirmation_pending;
+    char       notified_hold[41];
 };
 
 enum {

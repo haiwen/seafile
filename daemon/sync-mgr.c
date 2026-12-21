@@ -1002,6 +1002,23 @@ exceed_max_deleted_files (SeafRepo *repo);
 static void
 notify_delete_confirmation (const char *repo_name, const char *desc, const char *confirmation_id);
 
+/* Check before deletion confirmation on both fresh commits and retries.
+ * A database read failure must never be interpreted as approval. */
+static gboolean
+upload_blocked (SeafRepo *repo, SyncInfo *info, const char *commit_id)
+{
+    int held = seaf_repo_upload_held (repo, commit_id);
+    if (held < 0) {
+        seaf_warning ("Unable to verify upload approval for %.8s.\n", repo->id);
+        return TRUE;
+    }
+    if (held && strcmp (info->notified_hold, commit_id) != 0) {
+        seaf_mq_manager_publish_notification (seaf->mq_mgr, "sync.upload_held", repo->id);
+        g_strlcpy (info->notified_hold, commit_id, sizeof(info->notified_hold));
+    }
+    return held != 0;
+}
+
 static void
 commit_job_done (void *vres)
 {
@@ -1031,6 +1048,11 @@ commit_job_done (void *vres)
     }
 
     if (res->changed) {
+        if (upload_blocked (repo, task->info, repo->head->commit_id)) {
+            transition_sync_state (task, SYNC_STATE_CANCELED);
+            g_free (res);
+            return;
+        }
         char *desc = NULL;
         desc = exceed_max_deleted_files (repo);
         if (desc) {
@@ -1539,6 +1561,10 @@ sync_repo_v2 (SeafSyncManager *manager, SeafRepo *repo, gboolean is_manual_sync)
 
     if (strcmp (master->commit_id, local->commit_id) != 0) {
         if (is_manual_sync || can_schedule_repo (manager, repo) || info->del_confirmation_pending) {
+            if (upload_blocked (repo, info, local->commit_id)) {
+                repo->last_sync_time = time (NULL);
+                goto out;
+            }
             task = create_sync_task_v2 (manager, repo, is_manual_sync, FALSE);
             if (!task->info->del_confirmation_pending) {
                 char *desc = NULL;
