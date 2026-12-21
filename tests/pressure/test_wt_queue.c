@@ -146,31 +146,26 @@ test_byte_limit (void)
 }
 
 static void
-test_ledger_drift_recount (void)
+test_partial_batches (void)
 {
     WTStatus *st = create_wt_status (REPO);
-    st->event_bytes_limit = 4096;
-
-    /* repo-mgr leaks some events on partial commits: their bytes never refund */
-    for (int i = 0; i < 40; ++i) {
-        char path[32];
-        g_snprintf (path, sizeof(path), "leak%d", i);
-        push (st, WT_EVENT_DELETE, path, NULL);
-        WTEvent *leaked = pop (st);
-        leaked->ledger = NULL;      /* stands in for a never-freed event */
-        wt_event_free (leaked);
+    for (int i = 0; i < 500; ++i) {
+        push (st, WT_EVENT_CREATE_OR_UPDATE, "build", NULL);
+        wt_event_free (pop (st));
     }
-    g_assert_cmpint (st->event_bytes, >, 2048);
-
-    /* recount sees the queue is empty, so no spurious overflow */
-    g_assert_cmpint (push (st, WT_EVENT_DELETE, "real", NULL), ==, WT_PUSH_QUEUED);
-    for (int i = 0; i < 20; ++i) {
-        char path[32];
-        g_snprintf (path, sizeof(path), "r%d", i);
-        g_assert_cmpint (push (st, WT_EVENT_DELETE, path, NULL), ==, WT_PUSH_QUEUED);
+    g_assert_cmpint (st->event_bytes, ==, 0);
+    GQueue *paths = g_queue_new ();
+    for (int i = 0; i < WT_DEFERRED_LIMIT * 4; ++i)
+        wt_defer_path (paths, "build/file");
+    g_assert_cmpuint (paths->length, ==, WT_DEFERRED_LIMIT + 1);
+    for (int i = 0; i < WT_DEFERRED_LIMIT; ++i) {
+        char *path = g_queue_pop_head (paths);
+        g_assert_cmpstr (path, ==, "build/file");
+        g_free (path);
     }
-
-    drain (st);
+    g_assert_cmpuint (paths->length, ==, 1);
+    g_assert_null (g_queue_peek_head (paths));
+    g_queue_free (paths);
     wt_status_unref (st);
 }
 
@@ -462,7 +457,7 @@ main (int argc, char **argv)
     g_test_add_func ("/pressure/no-coalesce-into-remain-files", test_no_coalesce_into_remain_files);
     g_test_add_func ("/pressure/count-limit-overflows-once", test_count_limit_overflows_once);
     g_test_add_func ("/pressure/byte-limit", test_byte_limit);
-    g_test_add_func ("/pressure/ledger-drift-recount", test_ledger_drift_recount);
+    g_test_add_func ("/pressure/partial-batches", test_partial_batches);
     g_test_add_func ("/pressure/borrowed-event-survives-overflow", test_borrowed_event_survives_overflow);
     g_test_add_func ("/pressure/active-paths", test_active_paths);
     g_test_add_func ("/pressure/seeded-model", test_seeded_model);

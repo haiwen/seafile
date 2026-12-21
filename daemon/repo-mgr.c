@@ -1765,7 +1765,7 @@ add_file (const char *repo_id,
         }
     } else {
         *total_size += (gint64)(st->st_size);
-        g_queue_push_tail (*remain_files, g_strdup(path));
+        wt_defer_path (*remain_files, path);
     }
 
     if (ret < 0) {
@@ -1964,7 +1964,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                   NULL);
             }
         } else
-            g_queue_push_tail (*(params->remain_files), g_strdup(path));
+            wt_defer_path (*(params->remain_files), path);
     }
 
     return 0;
@@ -2240,7 +2240,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                   NULL);
             }
         } else
-            g_queue_push_tail (*(params->remain_files), g_strdup(path));
+            wt_defer_path (*(params->remain_files), path);
     }
 
     return ret;
@@ -2686,7 +2686,13 @@ add_remain_files (SeafRepo *repo, struct index_state *istate,
     SeafStat st;
     struct cache_entry *ce;
 
-    while ((path = g_queue_pop_head (remain_files)) != NULL) {
+    while (g_queue_peek_head (remain_files) != NULL) {
+        path = g_queue_pop_head (remain_files);
+        /* Rules may have changed while an earlier batch was uploading. */
+        if (ignore_list && check_full_path_ignore (repo->worktree, path, ignore_list)) {
+            g_free (path);
+            continue;
+        }
         full_path = g_build_filename (repo->worktree, path, NULL);
         if (seaf_stat (full_path, &st) < 0) {
             seaf_warning ("Failed to stat %s: %s.\n", full_path, strerror(errno));
@@ -3064,6 +3070,7 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
             if (remain_files) {
                 if (g_queue_get_length (remain_files) == 0) {
                     g_queue_free (remain_files);
+                    wt_event_free (event);
                     return TRUE;
                 }
 
@@ -3081,6 +3088,8 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
                     info->multipart_upload = TRUE;
                     info->total_bytes = *total_size;
                 }
+            } else {
+                wt_event_free (event);
             }
 
             return TRUE;
@@ -3091,6 +3100,14 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
         add_remain_files (repo, istate, crypt, event->remain_files,
                           ignore_list, total_size);
         if (g_queue_get_length (event->remain_files) != 0) {
+            if (!g_queue_peek_head (event->remain_files)) {
+                /* End the current batch and replay the directory against
+                 * the updated index. No unbounded list of remaining paths. */
+                g_queue_free (event->remain_files);
+                event->remain_files = NULL;
+                info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
+                info->end_multipart_upload = TRUE;
+            }
             pthread_mutex_lock (&status->q_lock);
             g_queue_push_head (status->event_q, event);
             pthread_mutex_unlock (&status->q_lock);
@@ -3098,10 +3115,9 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
         } else {
             info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
             info->end_multipart_upload = TRUE;
+            wt_event_free (event);
             return TRUE;
         }
-        if (*total_size >= MAX_COMMIT_SIZE)
-            return TRUE;
     }
 
     return FALSE;
@@ -3617,6 +3633,10 @@ update_path_sync_status (SeafRepo *repo, WTStatus *status,
     while (1) {
         pthread_mutex_lock (&status->ap_q_lock);
         path = g_queue_pop_head (status->active_paths);
+#ifdef __APPLE__
+        if (path)
+            status->ap_bytes -= strlen (path) + 1 + sizeof(GList);
+#endif
         pthread_mutex_unlock (&status->ap_q_lock);
 
         if (!path)
@@ -4374,7 +4394,7 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             /* If consecutive CREATE_OR_UPDATE events present
                in the event queue, only process the last one.
             */
-            if (next_event &&
+            if (!event->remain_files && next_event &&
                 next_event->ev_type == event->ev_type &&
                 strcmp (next_event->path, event->path) == 0)
                 break;
@@ -4518,8 +4538,17 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             update_attributes (repo, istate, repo->worktree, event->path);
             break;
         case WT_EVENT_OVERFLOW:
-            seaf_warning ("Kernel event queue overflowed, fall back to scan.\n");
+            seaf_warning ("Event queue overflowed, fall back to scan.\n");
+#ifdef __APPLE__
+            /* The marker covers only events preceding its dequeue. Later
+             * events must still queue while the partial scan is replayed. */
+            event->ev_type = WT_EVENT_SCAN_DIR;
+            if (handle_add_files (repo, istate, crypt, ignore_list, fset,
+                                  status, event, &scanned_dirs, &total_size))
+                goto out;
+#else
             scan_worktree_for_changes (istate, repo, crypt, ignore_list, fset);
+#endif
             break;
         case WT_EVENT_WATCH_ERROR:
             seaf_warning ("Worktree watch failed for repo %s at %s.\n",

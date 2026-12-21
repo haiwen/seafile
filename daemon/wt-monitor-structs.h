@@ -69,6 +69,18 @@ typedef struct WTStatus {
     gint        ap_bytes;           /* under ap_q_lock */
 } WTStatus;
 
+/* A null tail records that the original directory must be visited again
+ * after this bounded batch. The queued paths themselves are never null. */
+#define WT_DEFERRED_LIMIT 8192
+static inline void
+wt_defer_path (GQueue *paths, const char *path)
+{
+    if (paths->length < WT_DEFERRED_LIMIT)
+        g_queue_push_tail (paths, g_strdup (path));
+    else if (paths->length == WT_DEFERRED_LIMIT)
+        g_queue_push_tail (paths, NULL);
+}
+
 /* Defaults per library. Worst case pending memory is about the byte limits. */
 #define WT_EVENT_COUNT_LIMIT 100000
 #define WT_EVENT_BYTES_LIMIT (32 * 1024 * 1024)

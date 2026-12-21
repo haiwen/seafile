@@ -48,17 +48,6 @@ event_charge (const WTEvent *event)
     return n;
 }
 
-/* Exact bytes of queued events. Caller holds q_lock. */
-static gint
-recount_event_bytes (GQueue *q)
-{
-    gint n = 0;
-    GList *ptr;
-    for (ptr = q->head; ptr; ptr = ptr->next)
-        n += ((WTEvent *)ptr->data)->charge;
-    return n;
-}
-
 /* A later CREATE_OR_UPDATE of a path is redundant while an earlier one is still
  * queued with only CREATE_OR_UPDATE after it: repo-mgr stats the path when it
  * gets there. Stop at anything else so delete/rename order is kept.
@@ -84,16 +73,7 @@ event_over_budget (WTStatus *status, gint charge)
 {
     if (g_queue_get_length (status->event_q) >= status->event_count_limit)
         return TRUE;
-    if (g_atomic_int_get (&status->event_bytes) + charge <= status->event_bytes_limit)
-        return FALSE;
-    /* The ledger can only run high (events repo-mgr leaks are never refunded),
-     * so confirm with an exact count before overflowing.
-     * shortcut: refunds of events borrowed during this reset are lost (a few KB
-     * low until the next recount), fine for a soft memory cap.
-     */
-    gint exact = recount_event_bytes (status->event_q);
-    g_atomic_int_set (&status->event_bytes, exact);
-    return exact + charge > status->event_bytes_limit;
+    return g_atomic_int_get (&status->event_bytes) + charge > status->event_bytes_limit;
 }
 
 static void
@@ -115,7 +95,7 @@ wt_status_push_event (WTStatus *status, WTEvent *event)
     pthread_mutex_lock (&status->q_lock);
 
     WTEvent *tail = g_queue_peek_tail (status->event_q);
-    if (!control && tail && tail->ev_type == WT_EVENT_OVERFLOW) {
+    if (type != WT_EVENT_WATCH_ERROR && tail && tail->ev_type == WT_EVENT_OVERFLOW) {
         /* The pending full rescan runs after this change and will see it. */
         ret = WT_PUSH_DROPPED;
     } else if (type == WT_EVENT_CREATE_OR_UPDATE &&
@@ -175,13 +155,8 @@ wt_status_push_active_path (WTStatus *status, const char *path)
         goto out;
     }
     if (status->ap_bytes + charge > status->ap_bytes_limit) {
-        status->ap_bytes = 0;
-        for (ptr = q->head; ptr; ptr = ptr->next)
-            status->ap_bytes += ap_charge (ptr->data);
-        if (status->ap_bytes + charge > status->ap_bytes_limit) {
-            ret = WT_PUSH_DROPPED;
-            goto out;
-        }
+        ret = WT_PUSH_DROPPED;
+        goto out;
     }
 
     g_queue_push_tail (q, g_strdup (path));
@@ -240,7 +215,7 @@ static void free_wt_status (WTStatus *status)
 void
 wt_status_ref (WTStatus *status)
 {
-    ++(status->ref_count);
+    g_atomic_int_inc (&status->ref_count);
 }
 
 void
@@ -248,6 +223,6 @@ wt_status_unref (WTStatus *status)
 {
     if (!status) return;
 
-    if (--(status->ref_count) <= 0)
+    if (g_atomic_int_dec_and_test (&status->ref_count))
         free_wt_status (status);
 }

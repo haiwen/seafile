@@ -84,7 +84,7 @@ free_repo_watch_info (RepoWatchInfo *info)
 {
     wt_status_unref (info->status);
     g_free (info->worktree);
-    g_free (info->rename_info->old_path);
+    unset_rename_processing_state (info->rename_info);
     g_free (info->rename_info);
     g_free (info);
 }
@@ -411,6 +411,12 @@ stream_callback (ConstFSEventStreamRef streamRef,
     for (i = 0; i < numEvents; i++) {
         seaf_debug("%ld Change %llu in %s, flags %x\n", (long)CFRunLoopGetCurrent(),
                    eventIds[i], paths[i], eventFlags[i]);
+        if (eventFlags[i] & kFSEventStreamEventFlagMustScanSubDirs) {
+            unset_rename_processing_state (info->rename_info);
+            add_event_to_queue (info->status, WT_EVENT_OVERFLOW, "", NULL);
+            g_atomic_int_set (&info->status->last_changed, (gint)time(NULL));
+            continue;
+        }
         process_one_event (paths[i], info, info->worktree,
                            eventIds[i], eventFlags[i], i==(numEvents - 1));
     }
