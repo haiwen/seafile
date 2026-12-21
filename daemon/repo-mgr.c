@@ -6,6 +6,8 @@
 #ifdef WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include "dir-ancestry.h"
 #endif
 
 #include <pthread.h>
@@ -1799,8 +1801,13 @@ typedef struct AddParams {
 
 static int
 add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
-                   AddParams *params, gboolean ignored)
+                   AddParams *params, gboolean ignored,
+                   const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, st, parent))
+        return 0;
+
     AddOptions *options = params->options;
     GDir *dir;
     const char *dname;
@@ -1867,7 +1874,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         if (ignored || should_ignore(full_path, dname, params->ignore_list)) {
             if (options && options->startup_scan) {
                 if (S_ISDIR(sub_st.st_mode))
-                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE);
+                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE, &current);
                 else
                     seaf_sync_manager_update_active_path (seaf->sync_mgr,
                                                           params->repo_id,
@@ -1884,7 +1891,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         ++n;
 
         if (S_ISDIR(sub_st.st_mode))
-            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE);
+            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE, &current);
         else if (S_ISREG(sub_st.st_mode))
             add_file (params->repo_id,
                       params->version,
@@ -2026,7 +2033,7 @@ add_recursive (const char *repo_id,
             .options = options,
         };
 
-        add_dir_recursive (path, full_path, &st, &params, FALSE);
+        add_dir_recursive (path, full_path, &st, &params, FALSE, NULL);
     }
 
     g_free (full_path);
@@ -3422,8 +3429,14 @@ update_active_path_recursive (SeafRepo *repo,
                               const char *path,
                               struct index_state *istate,
                               GList *ignore_list,
-                              gboolean ignored)
+                              gboolean ignored,
+                              const struct stat *dir_st,
+                              const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, dir_st, parent))
+        return;
+
     GDir *dir;
     GError *error = NULL;
     const char *name;
@@ -3470,7 +3483,7 @@ update_active_path_recursive (SeafRepo *repo,
 
         if (S_ISDIR(st.st_mode)) {
             update_active_path_recursive (repo, sub_path, istate, ignore_list,
-                                          ignore_sub);
+                                          ignore_sub, &st, &current);
         } else if (S_ISREG(st.st_mode)) {
             update_active_file (repo, sub_path, &st, istate,
                                 ignore_sub);
@@ -3541,7 +3554,12 @@ process_active_path (SeafRepo *repo, const char *path,
             update_active_file (repo, path, &st, istate, ignored);
         }
     } else {
+#ifdef WIN32
         update_active_path_recursive (repo, path, istate, ignore_list, ignored);
+#else
+        update_active_path_recursive (repo, path, istate, ignore_list, ignored,
+                                      &st, NULL);
+#endif
     }
 
     g_free (fullpath);
