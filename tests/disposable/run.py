@@ -59,8 +59,9 @@ def wait_until(desc, fn, timeout=180, interval=2):
 class Server:
     """Seafile CE + MariaDB + memcached on a private network, tmpfs storage."""
 
-    def __init__(self, image, run_id, redis_port=None):
+    def __init__(self, image, run_id, redis_port=None, extra_env=None):
         self.image, self.run_id, self.redis_port = image, run_id, redis_port
+        self.extra_env = extra_env or {}
         self.name = f"seafdisp-{run_id}"
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
@@ -78,7 +79,9 @@ class Server:
         sh("docker", "network", "create", "--label", f"{LABEL}={self.run_id}", self.name)
         self._run("db", "mariadb:10.11", "--tmpfs", "/var/lib/mysql",
                   "-e", f"MYSQL_ROOT_PASSWORD={db_root}", "-e", "MYSQL_LOG_CONSOLE=true")
-        if not self.redis_port:
+        if self.redis_port == "container":
+            self._run("redis", "redis:7-alpine")
+        elif not self.redis_port:
             self._run("memcached", "memcached:1.6.29")
         env = {
             "DB_HOST": "db", "DB_PORT": "3306", "DB_USER": "seafile",
@@ -86,6 +89,9 @@ class Server:
             "INIT_SEAFILE_MYSQL_ROOT_PASSWORD": db_root,
             "SEAFILE_MYSQL_DB_HOST": "db", "SEAFILE_MYSQL_DB_USER": "seafile",
             "SEAFILE_MYSQL_DB_PASSWORD": db_pw,
+            # 13.x setup stops with "missing ccnet db name parameter" without these
+            "SEAFILE_MYSQL_DB_CCNET_DB_NAME": "ccnet_db", "SEAFILE_MYSQL_DB_SEAFILE_DB_NAME": "seafile_db",
+            "SEAFILE_MYSQL_DB_SEAHUB_DB_NAME": "seahub_db",
             "JWT_PRIVATE_KEY": secrets.token_hex(32),
             "SEAFILE_SERVER_HOSTNAME": f"127.0.0.1:{self.port}",
             "SEAFILE_SERVER_PROTOCOL": "http", "SITE_ROOT": "/", "NON_ROOT": "false",
@@ -93,9 +99,12 @@ class Server:
             "INIT_SEAFILE_ADMIN_EMAIL": self.email,
             "INIT_SEAFILE_ADMIN_PASSWORD": self.password,
         }
-        if self.redis_port:  # host redis-server, for machines that can't pull memcached
+        if self.redis_port == "container":  # 13.x caches in redis
+            env.update(CACHE_PROVIDER="redis", REDIS_HOST="redis", REDIS_PORT="6379", REDIS_PASSWORD="")
+        elif self.redis_port:  # host redis-server, for machines that can't pull memcached
             env.update(CACHE_PROVIDER="redis", REDIS_HOST="host.docker.internal",
                        REDIS_PORT=str(self.redis_port), REDIS_PASSWORD="")
+        env.update(self.extra_env)
         envargs = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
         self._run("seafile", self.image, "--tmpfs", "/shared",
                   "-p", f"127.0.0.1:{self.port}:80", *envargs)
