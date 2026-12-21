@@ -8840,7 +8840,8 @@ GList *seaf_repo_load_ignore_files (const char *worktree)
         else
             pattern = g_strdup_printf("%s/%s", worktree, path);
 
-        list = g_list_prepend(list, pattern);
+        list = g_list_prepend (list, g_pattern_spec_new (pattern));
+        g_free (pattern);
     }
 
     fclose(fp);
@@ -8857,8 +8858,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
 {
     char *str;
     SeafStat st;
-    GPatternSpec *ignore_spec;
     GList *p;
+
+    if (!ignore_list)
+        return FALSE;
 
     str = g_strdup(fullpath);
 
@@ -8869,15 +8872,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
     }
 
     for (p = ignore_list; p != NULL; p = p->next) {
-        char *pattern = (char *)p->data;
-
-        ignore_spec = g_pattern_spec_new(pattern);
-        if (g_pattern_match_string(ignore_spec, str)) {
+        if (g_pattern_match_string (p->data, str)) {
             g_free (str);
-            g_pattern_spec_free(ignore_spec);
             return TRUE;
         }
-        g_pattern_spec_free(ignore_spec);
     }
 
     g_free (str);
@@ -8895,7 +8893,7 @@ void seaf_repo_free_ignore_files (GList *ignore_list)
         return;
 
     for (p = ignore_list; p != NULL; p = p->next)
-        free(p->data);
+        g_pattern_spec_free (p->data);
 
     g_list_free (ignore_list);
 }
