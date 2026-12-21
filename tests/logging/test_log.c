@@ -96,7 +96,7 @@ test_runtime_rotation (void)
 }
 
 /* An oversized file from a previous run is rotated before the daemon opens it,
- * and the legacy seafile-old.log is removed. */
+ * and the legacy seafile-old.log is preserved. */
 static void
 test_startup_rotation (void)
 {
@@ -109,7 +109,7 @@ test_startup_rotation (void)
     g_message ("fresh start\n");
     CHECK (file_size ("seafile.log.1") == 11 * MIB);
     CHECK (file_size ("seafile.log") < 1024);
-    CHECK (file_size ("seafile-old.log") == -1);
+    CHECK (file_size ("seafile-old.log") == 6);
     g_free (big); g_free (old); g_free (data);
 }
 
