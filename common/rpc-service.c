@@ -101,18 +101,28 @@ convert_repo_list (GList *inner_repos)
 int
 seafile_set_config (const char *key, const char *value, GError **error)
 {
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return seaf_sync_manager_set_pause (seaf->sync_mgr, value);
+
     return seafile_session_config_set_string(seaf, key, value);
 }
 
 char *
 seafile_get_config (const char *key, GError **error)
 {
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return seaf_sync_manager_get_pause (seaf->sync_mgr);
+
     return seafile_session_config_get_string(seaf, key);
 }
 
 int
 seafile_set_config_int (const char *key, int value, GError **error)
 {
+    /* The pause must go through seafile_set_config to take effect. */
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return -1;
+
     return seafile_session_config_set_int(seaf, key, value);
 }
 

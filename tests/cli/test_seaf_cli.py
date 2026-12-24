@@ -1,6 +1,8 @@
 """Pure-logic tests for app/seaf-cli. No daemon or pysearpc needed."""
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import sys
 import tempfile
@@ -36,51 +38,107 @@ class DurationTest(unittest.TestCase):
             with self.assertRaises(ValueError, msg=text):
                 cli.parse_duration(text)
 
-    def test_resume_due(self):
-        self.assertFalse(cli.resume_due(None, 100))
-        self.assertFalse(cli.resume_due('', 100))
-        self.assertFalse(cli.resume_due('101', 100))
-        self.assertTrue(cli.resume_due('100', 100))
-        self.assertTrue(cli.resume_due('garbage', 100))
-
 
 class FakeRpc:
-    def __init__(self, resume_at, enabled):
-        self.config = {cli.RESUME_AT_KEY: resume_at}
-        self.enabled = enabled
+    """Daemon side of the calls the pause and approval commands make."""
+
+    def __init__(self, pause='0', held=None, legacy=False):
+        self.config = {cli.PAUSE_KEY: pause}
+        self.held = held
+        self.legacy = legacy  # stores the pause without acting on it
 
     def seafile_get_config(self, key):
         return self.config.get(key)
 
     def seafile_set_config(self, key, value):
         self.config[key] = value
-
-    def is_auto_sync_enabled(self):
-        return self.enabled
-
-    def enable_auto_sync(self):
-        self.enabled = True
         return 0
 
+    def is_auto_sync_enabled(self):
+        return self.legacy or self.config[cli.PAUSE_KEY] == '0'
 
-class TimedResumeTest(unittest.TestCase):
-    def test_expired_resumes_and_clears(self):
-        rpc = FakeRpc('100', False)
-        with mock.patch.object(cli.time, 'time', return_value=200):
-            self.assertIsNone(cli._apply_timed_resume(rpc))
-        self.assertTrue(rpc.enabled)
-        self.assertEqual(rpc.config[cli.RESUME_AT_KEY], '')
+    def seafile_set_repo_property(self, repo_id, key, value):
+        if (repo_id, key, value) != ('lib', 'release-upload-hold', self.held):
+            return -1
+        self.held = None
+        return 0
 
-    def test_pending_stays_paused(self):
-        rpc = FakeRpc('300', False)
-        with mock.patch.object(cli.time, 'time', return_value=200):
-            self.assertEqual(cli._apply_timed_resume(rpc), '300')
-        self.assertFalse(rpc.enabled)
+    def get_repo_property(self, repo_id, key):
+        return self.held
 
-    def test_no_deadline_does_nothing(self):
-        rpc = FakeRpc(None, False)
-        self.assertIsNone(cli._apply_timed_resume(rpc))
-        self.assertFalse(rpc.enabled)
+    def get_repo_list(self, start, limit):
+        return [types.SimpleNamespace(id='lib', name='Docs', auto_sync=True)]
+
+    def get_repo_sync_task(self, repo_id):
+        return None
+
+    def get_file_sync_errors(self, offset, limit):
+        return []
+
+
+class CommandTest(unittest.TestCase):
+    def run_cli(self, rpc, *argv):
+        """Returns (exit code, output)."""
+        out = io.StringIO()
+        with mock.patch.object(cli, 'get_rpc_client', return_value=rpc), \
+             mock.patch.object(cli, '_conf_dir', return_value='/nonexistent'), \
+             mock.patch.object(cli, '_check_seafile'), \
+             mock.patch.object(cli.time, 'time', return_value=1000), \
+             mock.patch.object(sys, 'argv', ['seaf-cli', argv[0], '-c', 'conf', *argv[1:]]), \
+             contextlib.redirect_stdout(out):
+            try:
+                cli.main()
+            except SystemExit as e:
+                return e.code, out.getvalue()
+        return 0, out.getvalue()
+
+    def test_pause_and_resume(self):
+        rpc = FakeRpc()
+        self.assertEqual(self.run_cli(rpc, 'pause')[0], 0)
+        self.assertEqual(rpc.config, {cli.PAUSE_KEY: '-1'})
+        self.assertEqual(self.run_cli(rpc, 'pause', '--for', '1h')[0], 0)
+        self.assertEqual(rpc.config, {cli.PAUSE_KEY: '4600'})
+        self.assertEqual(self.run_cli(rpc, 'resume')[0], 0)
+        self.assertEqual(rpc.config, {cli.PAUSE_KEY: '0'})
+
+    def test_pause_reports_failure(self):
+        rpc = FakeRpc()
+        with mock.patch.object(rpc, 'seafile_set_config', return_value=-1):
+            self.assertEqual(self.run_cli(rpc, 'pause'), (1, 'Failed to pause auto sync\n'))
+        self.assertEqual(self.run_cli(FakeRpc(legacy=True), 'pause')[0], 1)
+
+    def test_missing_pause_key_uses_legacy_switches(self):
+        rpc = FakeRpc()
+        rpc.config.clear()
+        rpc.enable_auto_sync = mock.Mock(return_value=0)
+        rpc.disable_auto_sync = mock.Mock(return_value=0)
+        self.assertEqual(self.run_cli(rpc, 'pause', '--for', '1h')[0], 1)
+        rpc.disable_auto_sync.assert_not_called()
+        self.assertEqual(self.run_cli(rpc, 'pause')[0], 0)
+        rpc.disable_auto_sync.assert_called_once_with()
+        self.assertEqual(self.run_cli(rpc, 'resume')[0], 0)
+        rpc.enable_auto_sync.assert_called_once_with()
+        self.assertEqual(rpc.config, {})
+
+    def test_doctor_only_reads_the_pause(self):
+        for pause, shown in [('0', 'enabled'), ('-1', 'paused\n'), ('900', 'paused until')]:
+            rpc = FakeRpc(pause)
+            code, out = self.run_cli(rpc, 'doctor')
+            self.assertEqual(code, 0)
+            self.assertIn('Auto sync: ' + shown, out)
+            self.assertEqual(rpc.config[cli.PAUSE_KEY], pause)
+
+    def test_approve_upload(self):
+        rpc = FakeRpc(held='second')
+        self.assertIn('seaf-cli approve-upload lib second', self.run_cli(rpc, 'doctor')[1])
+        failure = (1, 'Could not approve this snapshot. Run seaf-cli doctor and try again.\n')
+        self.assertEqual(self.run_cli(rpc, 'approve-upload', 'lib', 'first'), failure)
+        self.assertEqual(rpc.held, 'second')
+        self.assertEqual(self.run_cli(rpc, 'approve-upload', 'lib', 'second'), (0, 'Upload approved\n'))
+        self.assertIsNone(rpc.held)
+        self.assertEqual(self.run_cli(rpc, 'approve-upload', 'lib', 'second'), failure)
+        with mock.patch.object(rpc, 'seafile_set_repo_property', side_effect=OSError):
+            self.assertEqual(self.run_cli(rpc, 'approve-upload', 'lib', 'second'), failure)
 
 
 class GlibPatternTest(unittest.TestCase):

@@ -145,6 +145,18 @@ seaf_sync_manager_enable_auto_sync (SeafSyncManager *mgr);
 int
 seaf_sync_manager_is_auto_sync_enabled (SeafSyncManager *mgr);
 
+/*
+ * Pause or resume auto sync and remember it across restarts.
+ * @value: see KEY_SYNC_PAUSE_UNTIL. Returns -1 and changes nothing if it's
+ * invalid or can't be saved.
+ */
+int
+seaf_sync_manager_set_pause (SeafSyncManager *mgr, const char *value);
+
+/* Returns the current state in the same format. Should be freed by caller. */
+char *
+seaf_sync_manager_get_pause (SeafSyncManager *mgr);
+
 const char *
 sync_state_to_str (int state);
 

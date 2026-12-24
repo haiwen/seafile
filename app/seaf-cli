@@ -23,6 +23,7 @@ Subcommands:
     create:           create a new library
     pause:            pause auto sync, optionally for a limited time
     resume:           resume auto sync
+    approve-upload:   approve the upload of a held snapshot
     explain:          tell which library a path belongs to and why it is
                           (not) synced
     doctor:           quick health report
@@ -87,13 +88,18 @@ Create a new library
 pause / resume
 --------------
 Pause or resume auto sync for all libraries. With `--for` (e.g. 90s, 30m, 1h, 1h30m, 2d) the
-deadline is stored in the daemon config as `cli_resume_at`. No background process is left
-running: the timed resume is applied the next time `seaf-cli status`, `resume`, `pause` or
-`doctor` runs after the deadline. The desktop client does not read `cli_resume_at`. The daemon
-keeps the pause in memory only, so restarting the daemon also resumes auto sync.
+daemon resumes by itself at the deadline. The daemon stores the pause as `sync_pause_until`, so
+it survives a restart and is shared with the desktop client: the last change wins.
 
     seaf-cli pause [--for <duration>]
     seaf-cli resume
+
+approve-upload
+--------------
+Approve one held upload. `seaf-cli doctor` shows the library id and the snapshot. Nothing is
+approved if the library holds another snapshot by now. The upload starts with the next auto sync.
+
+    seaf-cli approve-upload <library-id> <snapshot>
 
 explain
 -------
@@ -844,7 +850,6 @@ def seaf_status(args):
     conf_dir = _conf_dir(args)
 
     seafile_rpc = get_rpc_client(conf_dir)
-    _apply_timed_resume(seafile_rpc)
     recent_sync_errors = seafile_rpc.get_file_sync_errors(0, args.sync_error_count)
 
     def format_sync_error(sync_error):
@@ -1040,13 +1045,15 @@ def seaf_create(args):
     print(repo_id)
 
 
-RESUME_AT_KEY = 'cli_resume_at'
+# '0' is enabled, '-1' is paused until resumed, anything else is the epoch second to resume at.
+PAUSE_KEY = 'sync_pause_until'
 DURATION_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 
 # Mirrors ignore_table and office_temp_ignore_patterns in daemon/repo-mgr.c.
 BUILTIN_IGNORE = ['*~', '*.sbak', '#*#', 'Thumbs.db', '.DS_Store', '._*']
 OFFICE_TEMP_IGNORE = ['~$*', '*.tmp', '.~lock*#', '.~*']
 UPLOAD_HOLD_KEY = 'upload-hold'
+UPLOAD_RELEASE_KEY = 'release-upload-hold'
 
 
 def parse_duration(text):
@@ -1058,30 +1065,21 @@ def parse_duration(text):
     return seconds
 
 
-def resume_due(value, now):
-    '''True when a stored cli_resume_at deadline has passed.'''
-    if not value:
-        return False
-    try:
-        return int(value) <= now
-    except ValueError:
-        return True  # unreadable deadline: resume rather than stay paused forever
-
-
 def format_timestamp(timestamp):
     return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(int(timestamp)))
 
 
-def _apply_timed_resume(seafile_rpc):
-    '''Resume auto sync if a `pause --for` deadline passed. Returns the pending deadline, if any.'''
-    value = seafile_rpc.seafile_get_config(RESUME_AT_KEY)
-    if not resume_due(value, time.time()):
-        return value or None
-    seafile_rpc.seafile_set_config(RESUME_AT_KEY, '')
-    if not seafile_rpc.is_auto_sync_enabled():
-        seafile_rpc.enable_auto_sync()
-        logging.info('Timed pause expired, auto sync resumed')
-    return None
+def _set_pause(seafile_rpc, value):
+    # Older daemons store unknown keys without acting on them. Never leave a
+    # misleading deadline that the desktop or a later upgrade could pick up.
+    if not seafile_rpc.seafile_get_config(PAUSE_KEY):
+        if value == '0':
+            return seafile_rpc.enable_auto_sync() == 0
+        if value == '-1':
+            return seafile_rpc.disable_auto_sync() == 0
+        return False
+    return (seafile_rpc.seafile_set_config(PAUSE_KEY, value) == 0 and
+            bool(seafile_rpc.is_auto_sync_enabled()) == (value == '0'))
 
 
 def glib_pattern_match(pattern, string):
@@ -1184,19 +1182,15 @@ def seaf_pause(args):
             print(e)
             sys.exit(1)
 
-    seafile_rpc = get_rpc_client(conf_dir)
-    if seafile_rpc.disable_auto_sync() != 0:
+    resume_at = -1 if seconds is None else int(time.time()) + seconds
+    if not _set_pause(get_rpc_client(conf_dir), str(resume_at)):
         print('Failed to pause auto sync')
         sys.exit(1)
 
     if seconds is None:
-        seafile_rpc.seafile_set_config(RESUME_AT_KEY, '')
-        print('Auto sync paused until "seaf-cli resume" or a daemon restart')
+        print('Auto sync paused until "seaf-cli resume"')
     else:
-        resume_at = int(time.time()) + seconds
-        seafile_rpc.seafile_set_config(RESUME_AT_KEY, str(resume_at))
-        print('Auto sync paused until %s. It resumes on the first "seaf-cli status", "doctor" or "resume" after that time.'
-              % format_timestamp(resume_at))
+        print('Auto sync paused until %s' % format_timestamp(resume_at))
 
 
 def seaf_resume(args):
@@ -1204,12 +1198,29 @@ def seaf_resume(args):
 
     conf_dir = _conf_dir(args)
 
-    seafile_rpc = get_rpc_client(conf_dir)
-    seafile_rpc.seafile_set_config(RESUME_AT_KEY, '')
-    if seafile_rpc.enable_auto_sync() != 0:
+    if not _set_pause(get_rpc_client(conf_dir), '0'):
         print('Failed to resume auto sync')
         sys.exit(1)
     print('Auto sync resumed')
+
+
+def seaf_approve_upload(args):
+    '''Approve the upload of a held snapshot'''
+
+    conf_dir = _conf_dir(args)
+
+    seafile_rpc = get_rpc_client(conf_dir)
+    try:
+        # The daemon releases the hold only if it still names this snapshot.
+        approved = seafile_rpc.seafile_set_repo_property(
+            args.repo_id, UPLOAD_RELEASE_KEY, args.snapshot) == 0
+    except Exception:  # pysearpc raises NetworkError when the socket is missing
+        logging.debug('RPC failed', exc_info=True)
+        approved = False
+    if not approved:
+        print('Could not approve this snapshot. Run seaf-cli doctor and try again.')
+        sys.exit(1)
+    print('Upload approved')
 
 
 def seaf_explain(args):
@@ -1243,7 +1254,7 @@ def seaf_doctor(args):
 
     seafile_rpc = get_rpc_client(conf_dir)
     try:
-        pending = _apply_timed_resume(seafile_rpc)
+        pause_until = seafile_rpc.seafile_get_config(PAUSE_KEY)
         auto_sync_enabled = seafile_rpc.is_auto_sync_enabled()
     except Exception as e:  # pysearpc raises NetworkError when the socket is missing
         logging.debug('RPC failed', exc_info=True)
@@ -1252,8 +1263,8 @@ def seaf_doctor(args):
     print('Daemon: reachable')
     if auto_sync_enabled:
         print('Auto sync: enabled')
-    elif pending:
-        print('Auto sync: paused until %s' % format_timestamp(pending))
+    elif pause_until not in (None, '0', '-1'):
+        print('Auto sync: paused until %s' % format_timestamp(pause_until))
     else:
         print('Auto sync: paused')
 
@@ -1271,7 +1282,7 @@ def seaf_doctor(args):
             state = task.state
         held = seafile_rpc.get_repo_property(repo.id, UPLOAD_HOLD_KEY)
         if held:
-            state += ', upload held at snapshot %s until approved' % held
+            state += ', upload held, approve with: seaf-cli approve-upload %s %s' % (repo.id, held)
         print('  {:<50s}\t{}'.format(repo.name, state))
 
     sync_errors = seafile_rpc.get_file_sync_errors(0, args.sync_error_count)
@@ -1415,12 +1426,19 @@ def main():
     parser_pause = subparsers.add_parser('pause', help='Pause auto sync')
     parser_pause.set_defaults(func=seaf_pause)
     parser_pause.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
-    parser_pause.add_argument('--for', dest='duration', help='resume after e.g. 30m, 1h, 1h30m (applied by the next seaf-cli status/doctor/resume)', type=str)
+    parser_pause.add_argument('--for', dest='duration', help='resume after e.g. 30m, 1h, 1h30m', type=str)
 
     # resume
     parser_resume = subparsers.add_parser('resume', help='Resume auto sync')
     parser_resume.set_defaults(func=seaf_resume)
     parser_resume.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+
+    # approve-upload
+    parser_approve = subparsers.add_parser('approve-upload', help='Approve the upload of a held snapshot')
+    parser_approve.set_defaults(func=seaf_approve_upload)
+    parser_approve.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+    parser_approve.add_argument('repo_id', help='library id shown by seaf-cli doctor', type=str)
+    parser_approve.add_argument('snapshot', help='held snapshot shown by seaf-cli doctor', type=str)
 
     # explain
     parser_explain = subparsers.add_parser('explain', help='Explain whether a local path is synced or ignored')

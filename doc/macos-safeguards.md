@@ -65,7 +65,9 @@ directories for -c (including logs/), -d and -w.
   This counts index changes, not distinct paths. Initial and forced commits
   bypass the detector. Renames and new folders count too.
 * 10,000 indexed changes within a minute hold the upload of that exact
-  snapshot until it is approved (tray: Review held uploads). The hold
+  snapshot until it is approved (tray: Review held uploads, or
+  `seaf-cli approve-upload <repo id> <snapshot>` with the values shown by
+  `seaf-cli doctor`). Only that exact snapshot is released. The hold
   survives restarts. A pass that commits nothing drops its hold.
 * Directory symlinks back to the library or any enclosing folder are never
   followed, including when a scan starts in a subfolder.
@@ -73,6 +75,9 @@ directories for -c (including logs/), -d and -w.
   their resolved path. FSEvents subfolder rescans scan only that subfolder.
 * Ignore a folder adds a relative rule to seafile-ignore.txt. This file may sync
   across machines. Verify any previously tracked files separately on a test server.
+* Rules also cover everything below an excluded folder. Files that were already
+  synced stay on the server when they or their parent folder are deleted locally,
+  and also when the rule is removed later. A rule change rescans the library once.
 * On POSIX, an ignored directory has one status entry. Check badges after
   changing rules on previously synced folders, particularly cached child entries.
 * Each daemon log rotates at 10 MiB with four backups. Rotation is checked
@@ -80,8 +85,16 @@ directories for -c (including logs/), -d and -w.
 * Tray: Pause syncing for 15 minutes, 1 hour or until 08:00 tomorrow.
   Review last burst opens Manage exclusions with a suggested rule; nothing
   is saved until you click Save.
-* CLI: `seaf-cli pause [--for 30m]`, `resume`, `explain <path>`, `doctor`.
+* The daemon owns the pause and keeps it across restarts. The tray and the CLI
+  use the config key `sync_pause_until` with seafile_get_config and
+  seafile_set_config: `0` is enabled, `-1` paused until resumed, any other
+  positive number the epoch second at which syncing resumes. Invalid values
+  are rejected.
+* CLI: `seaf-cli pause [--for 30m]`, `resume`, `explain <path>`, `doctor`,
+  `approve-upload <repo id> <snapshot>`.
   Unit tests: `python3 -B -m unittest discover -s tests/cli`.
+* `make check` runs `daemon/test-sync-session.c`, which covers exclusions,
+  multipart uploads and pauses with a fake server and watcher.
 
 ## End-to-end test
 

@@ -85,7 +85,11 @@ struct _SeafSyncManagerPriv {
     int    pulse_count;
 
     /* When FALSE, auto sync is globally disabled */
-    gboolean   auto_sync_enabled;
+    gint       auto_sync_enabled; /* Read by the scheduler and RPC threads. */
+    /* Numeric KEY_SYNC_PAUSE_UNTIL. Held for the whole change, since RPC
+     * threads and the scheduler can both pause or resume. */
+    gint64     pause_until;
+    pthread_mutex_t pause_lock;
 
     GHashTable *active_paths;
     pthread_mutex_t paths_lock;
@@ -153,7 +157,8 @@ seaf_sync_manager_new (SeafileSession *seaf)
 {
     SeafSyncManager *mgr = g_new0 (SeafSyncManager, 1);
     mgr->priv = g_new0 (SeafSyncManagerPriv, 1);    
-    mgr->priv->auto_sync_enabled = TRUE;
+    g_atomic_int_set (&mgr->priv->auto_sync_enabled, TRUE);
+    pthread_mutex_init (&mgr->priv->pause_lock, NULL);
     mgr->seaf = seaf;
 
     mgr->sync_interval = DEFAULT_SYNC_INTERVAL;
@@ -212,9 +217,56 @@ seaf_sync_manager_get_sync_info (SeafSyncManager *mgr,
     return g_hash_table_lookup (mgr->sync_infos, repo_id);
 }
 
+static gboolean
+parse_pause (const char *value, gint64 *until)
+{
+    char *end;
+
+    if (g_strcmp0 (value, "0") == 0 || g_strcmp0 (value, "-1") == 0) {
+        *until = value[0] == '0' ? 0 : -1;
+        return TRUE;
+    }
+
+    /* g_ascii_strtoll() also accepts spaces and signs. */
+    if (!value || !g_ascii_isdigit (value[0]))
+        return FALSE;
+    errno = 0;
+    *until = g_ascii_strtoll (value, &end, 10);
+    return errno == 0 && *end == 0 && *until > 0;
+}
+
+static int
+save_pause (SeafSyncManager *mgr, gint64 until)
+{
+    char *value = g_strdup_printf ("%"G_GINT64_FORMAT, until);
+    int ret = seafile_session_config_set_string (mgr->seaf, KEY_SYNC_PAUSE_UNTIL, value);
+    g_free (value);
+    return ret;
+}
+
+/* Runs before the scheduler and the RPC server are started. */
 int
 seaf_sync_manager_init (SeafSyncManager *mgr)
 {
+    SeafSyncManagerPriv *priv = mgr->priv;
+    char *value = seafile_session_config_get_string (mgr->seaf, KEY_SYNC_PAUSE_UNTIL);
+    char *legacy = seafile_session_config_get_string (mgr->seaf, KEY_LEGACY_RESUME_AT);
+    gint64 until;
+
+    if (!parse_pause (value ? value : legacy, &until) ||
+        (until > 0 && until <= (gint64)time(NULL)))
+        until = 0;
+
+    priv->pause_until = until;
+    g_atomic_int_set (&priv->auto_sync_enabled, until == 0);
+    if (until != 0)
+        seaf_message ("Auto sync is still paused.\n");
+
+    if (save_pause (mgr, until) == 0 && legacy && legacy[0] != 0)
+        seafile_session_config_set_string (mgr->seaf, KEY_LEGACY_RESUME_AT, "");
+
+    g_free (value);
+    g_free (legacy);
     return 0;
 }
 
@@ -565,27 +617,47 @@ update_sync_info_error_state (SyncTask *task, int new_state)
 
 static void commit_repo (SyncTask *task);
 
+/* Whether the event queue still holds the rest of a multipart upload. SyncInfo
+ * can't tell: it outlives the task, and the watch may have been replaced or
+ * removed since. */
+static gboolean
+has_next_batch (SyncTask *task)
+{
+    SyncInfo *info = task->info;
+    WTStatus *status;
+    gboolean ret;
+
+    if (!info->multipart_upload || info->end_multipart_upload)
+        return FALSE;
+
+    status = seaf_wt_monitor_get_worktree_status (seaf->wt_monitor, info->repo_id);
+    ret = status && status->partial_commit;
+    wt_status_unref (status);
+    return ret;
+}
+
 static void
 transition_sync_state (SyncTask *task, int new_state)
 {
     g_return_if_fail (new_state >= 0 && new_state < SYNC_STATE_NUM);
 
     SyncInfo *info = task->info;
+    gboolean next_batch = new_state == SYNC_STATE_DONE && has_next_batch (task);
 
     if (task->state != new_state) {
         if (((task->state == SYNC_STATE_INIT && task->uploaded) ||
              task->state == SYNC_STATE_FETCH) &&
             new_state == SYNC_STATE_DONE &&
             need_notify_sync(task->repo))
-            notify_sync (task->repo, (info->multipart_upload && !info->end_multipart_upload));
+            notify_sync (task->repo, next_batch);
 
         /* If we're in the process of uploading large set of files, they'll be splitted
          * into multiple batches for upload. We want to immediately start the next batch
          * after previous one is done.
          */
-        if (new_state == SYNC_STATE_DONE &&
-            info->multipart_upload &&
-            !info->end_multipart_upload) {
+        if (next_batch) {
+            /* A manual task would scan the worktree and leave the queue as is. */
+            task->is_manual_sync = FALSE;
             commit_repo (task);
             return;
         }
@@ -1089,7 +1161,9 @@ commit_repo (SyncTask *task)
 
     task->mgr->commit_job_running = TRUE;
 
-    transition_sync_state (task, SYNC_STATE_COMMIT);
+    /* The task may have been canceled while waiting for its turn. */
+    if (task->state != SYNC_STATE_CANCEL_PENDING)
+        transition_sync_state (task, SYNC_STATE_COMMIT);
 
     if (seaf_job_manager_schedule_job (seaf->job_mgr, 
                                        commit_job, 
@@ -2608,12 +2682,17 @@ check_and_subscribe_repo (SeafSyncManager *mgr, SeafRepo *repo)
 }
 #endif
 
+static void
+resume_expired_pause (SeafSyncManager *mgr);
+
 static int
 auto_sync_pulse (void *vmanager)
 {
     SeafSyncManager *manager = vmanager;
     GList *repos, *ptr;
     SeafRepo *repo;
+
+    resume_expired_pause (manager);
 
     repos = seaf_repo_manager_get_repo_list (manager->seaf->repo_mgr, -1, -1);
 
@@ -2627,7 +2706,7 @@ auto_sync_pulse (void *vmanager)
     for (ptr = repos; ptr != NULL; ptr = ptr->next) {
         repo = ptr->data;
 
-        if (!manager->priv->auto_sync_enabled || !repo->auto_sync)
+        if (!seaf_sync_manager_is_auto_sync_enabled (manager) || !repo->auto_sync)
             continue;
 
         /* Every second, we'll check the worktree to see if it still exists.
@@ -2856,21 +2935,6 @@ disable_auto_sync_for_repos (SeafSyncManager *mgr)
     g_list_free (repos);
 }
 
-int
-seaf_sync_manager_disable_auto_sync (SeafSyncManager *mgr)
-{
-    if (!seaf->started) {
-        seaf_message ("sync manager is not started, skip disable auto sync.\n");
-        return -1;
-    }
-
-    disable_auto_sync_for_repos (mgr);
-
-    mgr->priv->auto_sync_enabled = FALSE;
-    g_debug ("[sync mgr] auto sync is disabled\n");
-    return 0;
-}
-
 static void
 enable_auto_sync_for_repos (SeafSyncManager *mgr)
 {
@@ -2888,28 +2952,89 @@ enable_auto_sync_for_repos (SeafSyncManager *mgr)
     g_list_free (repos);
 }
 
+/* The caller holds pause_lock. Before the daemon is started there are no tasks
+ * yet, and the repo manager is about to watch the repos in either state. */
+static void
+apply_pause (SeafSyncManager *mgr, gint64 until)
+{
+    mgr->priv->pause_until = until;
+
+    if (until == 0) {
+        if (seaf->started)
+            enable_auto_sync_for_repos (mgr);
+        g_atomic_int_set (&mgr->priv->auto_sync_enabled, TRUE);
+    } else {
+        g_atomic_int_set (&mgr->priv->auto_sync_enabled, FALSE);
+        if (seaf->started)
+            disable_auto_sync_for_repos (mgr);
+    }
+    g_debug ("[sync mgr] auto sync is %s\n", until == 0 ? "enabled" : "disabled");
+}
+
+int
+seaf_sync_manager_set_pause (SeafSyncManager *mgr, const char *value)
+{
+    gint64 until;
+    int ret;
+
+    if (!parse_pause (value, &until))
+        return -1;
+    if (until > 0 && until <= (gint64)time(NULL))
+        until = 0;
+
+    pthread_mutex_lock (&mgr->priv->pause_lock);
+    ret = save_pause (mgr, until);
+    if (ret == 0)
+        apply_pause (mgr, until);
+    pthread_mutex_unlock (&mgr->priv->pause_lock);
+
+    return ret;
+}
+
+char *
+seaf_sync_manager_get_pause (SeafSyncManager *mgr)
+{
+    pthread_mutex_lock (&mgr->priv->pause_lock);
+    char *value = g_strdup_printf ("%"G_GINT64_FORMAT, mgr->priv->pause_until);
+    pthread_mutex_unlock (&mgr->priv->pause_lock);
+    return value;
+}
+
+static void
+resume_expired_pause (SeafSyncManager *mgr)
+{
+    SeafSyncManagerPriv *priv = mgr->priv;
+
+    /* Don't stall the main loop while an RPC thread changes the pause. */
+    if (seaf_sync_manager_is_auto_sync_enabled (mgr) || pthread_mutex_trylock (&priv->pause_lock) != 0)
+        return;
+
+    if (priv->pause_until > 0 && (gint64)time(NULL) >= priv->pause_until) {
+        seaf_message ("Timed pause is over, resume auto sync.\n");
+        /* If this fails, the old deadline is expired after a restart too. */
+        save_pause (mgr, 0);
+        apply_pause (mgr, 0);
+    }
+    pthread_mutex_unlock (&priv->pause_lock);
+}
+
+/* For clients that don't use KEY_SYNC_PAUSE_UNTIL. */
+int
+seaf_sync_manager_disable_auto_sync (SeafSyncManager *mgr)
+{
+    return seaf_sync_manager_set_pause (mgr, "-1");
+}
+
 int
 seaf_sync_manager_enable_auto_sync (SeafSyncManager *mgr)
 {
-    if (!seaf->started) {
-        seaf_message ("sync manager is not started, skip enable auto sync.\n");
-        return -1;
-    }
-
-    enable_auto_sync_for_repos (mgr);
-
-    mgr->priv->auto_sync_enabled = TRUE;
-    g_debug ("[sync mgr] auto sync is enabled\n");
-    return 0;
+    return seaf_sync_manager_set_pause (mgr, "0");
 }
 
 int
 seaf_sync_manager_is_auto_sync_enabled (SeafSyncManager *mgr)
 {
-    if (mgr->priv->auto_sync_enabled)
-        return 1;
-    else
-        return 0;
+    return g_atomic_int_get (&mgr->priv->auto_sync_enabled);
 }
 
 static ActivePathsInfo *
@@ -3071,7 +3196,7 @@ get_repo_sync_status (SeafSyncManager *mgr, const char *repo_id)
     if (!repo)
         return g_strdup(path_status_tbl[SYNC_STATUS_NONE]);
 
-    if (!repo->auto_sync || !mgr->priv->auto_sync_enabled)
+    if (!repo->auto_sync || !seaf_sync_manager_is_auto_sync_enabled (mgr))
         return g_strdup(path_status_tbl[SYNC_STATUS_PAUSED]);
 
     char allzeros[41] = {0};
