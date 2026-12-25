@@ -25,6 +25,12 @@
 #define KEY_HIDE_WINDOWS_INCOMPATIBLE_PATH_NOTIFICATION "hide_windows_incompatible_path_notification"
 #define KEY_IGNORE_SYMLINKS "ignore_symlinks"
 
+/* "0" auto sync enabled, "-1" paused until resumed, otherwise the epoch second
+ * at which the daemon resumes. Read and written through the sync manager. */
+#define KEY_SYNC_PAUSE_UNTIL "sync_pause_until"
+/* Written by seaf-cli before the daemon owned the pause. */
+#define KEY_LEGACY_RESUME_AT "cli_resume_at"
+
 /* Http sync settings. */
 #define KEY_ENABLE_HTTP_SYNC "enable_http_sync"
 #define KEY_DISABLE_VERIFY_CERTIFICATE "disable_verify_certificate"

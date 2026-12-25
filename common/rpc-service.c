@@ -101,18 +101,28 @@ convert_repo_list (GList *inner_repos)
 int
 seafile_set_config (const char *key, const char *value, GError **error)
 {
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return seaf_sync_manager_set_pause (seaf->sync_mgr, value);
+
     return seafile_session_config_set_string(seaf, key, value);
 }
 
 char *
 seafile_get_config (const char *key, GError **error)
 {
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return seaf_sync_manager_get_pause (seaf->sync_mgr);
+
     return seafile_session_config_get_string(seaf, key);
 }
 
 int
 seafile_set_config_int (const char *key, int value, GError **error)
 {
+    /* The pause must go through seafile_set_config to take effect. */
+    if (g_strcmp0 (key, KEY_SYNC_PAUSE_UNTIL) == 0)
+        return -1;
+
     return seafile_session_config_set_int(seaf, key, value);
 }
 
@@ -403,6 +413,10 @@ seafile_get_repo_sync_task (const char *repo_id, GError **error)
 
         return (GObject *)s_task;
     }
+
+    if (g_atomic_int_get (&repo->upload_held))
+        return g_object_new (SEAFILE_TYPE_SYNC_TASK,
+                             "state", "upload held", "repo_id", repo_id, NULL);
 
     SyncInfo *info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo_id);
     if (!info || !info->current_task)

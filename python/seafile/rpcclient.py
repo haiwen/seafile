@@ -155,6 +155,16 @@ class SeafileRpcClient(NamedPipeClient):
         pass
     is_auto_sync_enabled = seafile_is_auto_sync_enabled
 
+    @searpc_func("int", [])
+    def seafile_disable_auto_sync():
+        pass
+    disable_auto_sync = seafile_disable_auto_sync
+
+    @searpc_func("int", [])
+    def seafile_enable_auto_sync():
+        pass
+    enable_auto_sync = seafile_enable_auto_sync
+
     @searpc_func("objlist", ["int", "int"])
     def seafile_get_file_sync_errors():
         pass

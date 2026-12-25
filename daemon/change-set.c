@@ -11,6 +11,7 @@
 
 #include "diff-simple.h"
 #include "change-set.h"
+#include "change-burst.h"
 
 struct _ChangeSetDir {
     int version;
@@ -570,6 +571,29 @@ apply_to_tree (ChangeSet *changeset,
     }
 }
 
+static void
+record_file_change (SeafRepo *repo, const char *path, gboolean quiet)
+{
+    if (!repo->change_burst)
+        repo->change_burst = g_new0 (ChangeBurst, 1);
+    if (!change_burst_record (repo->change_burst, g_get_monotonic_time ()) || quiet)
+        return;
+
+    char *folder = g_path_get_dirname (path);
+    json_t *obj = json_pack ("{s:s,s:s,s:s,s:i,s:i}",
+                             "repo_id", repo->id, "repo_name", repo->name,
+                             "folder", folder, "changes", BURST_LIMIT,
+                             "seconds", BURST_WINDOW / G_USEC_PER_SEC);
+    g_free (folder);
+    if (!obj)
+        return;
+    char *msg = json_dumps (obj, JSON_COMPACT);
+    if (msg)
+        seaf_mq_manager_publish_notification (seaf->mq_mgr, "sync.change_burst", msg);
+    g_free (msg);
+    json_decref (obj);
+}
+
 void
 add_to_changeset (ChangeSet *changeset,
                   char status,
@@ -581,6 +605,12 @@ add_to_changeset (ChangeSet *changeset,
 {
     apply_to_tree (changeset,
                    status, sha1, st, modifier, path, new_path);
+    /* Renames and new folders count too, or a mass rename would skip the hold. */
+    if (changeset->activity_repo &&
+        (status == DIFF_STATUS_ADDED || status == DIFF_STATUS_DIR_ADDED ||
+         status == DIFF_STATUS_RENAMED))
+        record_file_change (changeset->activity_repo, new_path ? new_path : path,
+                            changeset->quiet_scan);
 }
 
 static void

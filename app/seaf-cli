@@ -21,6 +21,12 @@ Subcommands:
                           seafile server
     desync:           desynchronize a library with seafile server
     create:           create a new library
+    pause:            pause auto sync, optionally for a limited time
+    resume:           resume auto sync
+    approve-upload:   approve the upload of a held snapshot
+    explain:          tell which library a path belongs to and why it is
+                          (not) synced
+    doctor:           quick health report
 
 
 Detail
@@ -79,12 +85,45 @@ Create a new library
 
     seaf-cli create -s <seahub-server-url> -n <library-name> -u <username> -p <password> [-a <2fa-code>] -t <description> [-e <library-password>]
 
+pause / resume
+--------------
+Pause or resume auto sync for all libraries. With `--for` (e.g. 90s, 30m, 1h, 1h30m, 2d) the
+daemon resumes by itself at the deadline. The daemon stores the pause as `sync_pause_until`, so
+it survives a restart and is shared with the desktop client: the last change wins.
+
+    seaf-cli pause [--for <duration>]
+    seaf-cli resume
+
+approve-upload
+--------------
+Approve one held upload. `seaf-cli doctor` shows the library id and the snapshot. Nothing is
+approved if the library holds another snapshot by now. The upload starts with the next auto sync.
+
+    seaf-cli approve-upload <library-id> <snapshot>
+
+explain
+-------
+Show which library a local path belongs to and whether the daemon's full scan would ignore it:
+a seafile-ignore.txt pattern, a built-in pattern (temp/backup/OS files), an ignored symlink
+(config ignore_symlinks), or a directory symlink cycle.
+
+    seaf-cli explain <path>
+
+doctor
+------
+Report daemon reachability, auto sync state, per-library sync state and errors, held uploads
+and the size of the log directory.
+
+    seaf-cli doctor
+
 '''
 import argparse
 import os
 import json
+import logging
 import subprocess
 import re
+import stat
 import sys
 import time
 import getpass
@@ -813,9 +852,6 @@ def seaf_status(args):
     seafile_rpc = get_rpc_client(conf_dir)
     recent_sync_errors = seafile_rpc.get_file_sync_errors(0, args.sync_error_count)
 
-    def format_timestamp(timestamp):
-        return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(timestamp))
-
     def format_sync_error(sync_error):
         repo_name = sync_error.repo_name or ''
         path = sync_error.path or '/'
@@ -1009,6 +1045,254 @@ def seaf_create(args):
     print(repo_id)
 
 
+# '0' is enabled, '-1' is paused until resumed, anything else is the epoch second to resume at.
+PAUSE_KEY = 'sync_pause_until'
+DURATION_UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+
+# Mirrors ignore_table and office_temp_ignore_patterns in daemon/repo-mgr.c.
+BUILTIN_IGNORE = ['*~', '*.sbak', '#*#', 'Thumbs.db', '.DS_Store', '._*']
+OFFICE_TEMP_IGNORE = ['~$*', '*.tmp', '.~lock*#', '.~*']
+UPLOAD_HOLD_KEY = 'upload-hold'
+UPLOAD_RELEASE_KEY = 'release-upload-hold'
+
+
+def parse_duration(text):
+    '''Parse 90s, 30m, 1h, 1h30m, 2d into seconds.'''
+    parts = re.findall(r'(\d+)([smhd])', text or '')
+    seconds = sum(int(n) * DURATION_UNITS[u] for n, u in parts)
+    if not parts or ''.join(n + u for n, u in parts) != text or seconds <= 0:
+        raise ValueError('Invalid duration %r, use e.g. 90s, 30m, 1h, 1h30m, 2d' % text)
+    return seconds
+
+
+def format_timestamp(timestamp):
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(int(timestamp)))
+
+
+def _set_pause(seafile_rpc, value):
+    # Older daemons store unknown keys without acting on them. Never leave a
+    # misleading deadline that the desktop or a later upgrade could pick up.
+    if not seafile_rpc.seafile_get_config(PAUSE_KEY):
+        if value == '0':
+            return seafile_rpc.enable_auto_sync() == 0
+        if value == '-1':
+            return seafile_rpc.disable_auto_sync() == 0
+        return False
+    return (seafile_rpc.seafile_set_config(PAUSE_KEY, value) == 0 and
+            bool(seafile_rpc.is_auto_sync_enabled()) == (value == '0'))
+
+
+def glib_pattern_match(pattern, string):
+    '''GPatternSpec semantics: '*' and '?' also match '/', no [] classes and no escapes.'''
+    regex = ''.join('.*' if c == '*' else '.' if c == '?' else re.escape(c) for c in pattern)
+    return re.fullmatch(regex, string, re.S) is not None
+
+
+def load_ignore_patterns(worktree):
+    '''Read seafile-ignore.txt like seaf_repo_load_ignore_files(): [(line, full path pattern)].'''
+    path = join(worktree, 'seafile-ignore.txt')
+    if not os.path.isfile(path):
+        return []
+    patterns = []
+    with open(path, encoding='utf-8', errors='surrogateescape') as f:
+        for line in f:
+            line = line.strip(' \t\n\r\f\v')
+            if not line or line.startswith('#'):
+                continue
+            # 'foo/' becomes '<worktree>/foo/*', as in the daemon
+            patterns.append((line, '%s/%s%s' % (worktree, line, '*' if line.endswith('/') else '')))
+    return patterns
+
+
+def explain_path(worktree, path, ignore_symlinks=False, sync_extra_temp_file=False):
+    '''Say why the daemon's full worktree scan (add_dir_recursive/should_ignore) would skip
+    path, or 'tracked'. Each component is checked from the top, so an ignored ancestor
+    hides its whole subtree, like the scan does.'''
+    rel = os.path.relpath(abspath(path), worktree)
+    if rel == '.':
+        return 'tracked (library root)'
+    patterns = load_ignore_patterns(worktree)
+    builtin = BUILTIN_IGNORE + ([] if sync_extra_temp_file else OFFICE_TEMP_IGNORE)
+    root_st = os.stat(worktree)
+    ancestors = {(root_st.st_dev, root_st.st_ino)}
+    full = worktree
+    for name in rel.split(os.sep):
+        full = join(full, name)
+        shown = os.path.relpath(full, worktree)
+        try:
+            st = os.stat(full)
+        except OSError as e:
+            if os.path.islink(full):
+                return 'skipped: %s is a broken symlink' % shown
+            return 'not found: %s (%s)' % (shown, e.strerror)
+        try:
+            encoded = name.encode('utf-8')
+        except UnicodeEncodeError:
+            return 'ignored: %s has a non-UTF-8 name' % shown
+        if len(encoded) >= 256:
+            return 'ignored: %s has a name of 256 bytes or more' % shown
+        for pattern in builtin:
+            if glib_pattern_match(pattern, name):
+                hint = ' (set sync_extra_temp_file=true to sync it)' if pattern in OFFICE_TEMP_IGNORE else ''
+                return 'ignored: %s matches built-in pattern %r%s' % (shown, pattern, hint)
+        is_dir = stat.S_ISDIR(st.st_mode)
+        candidate = full + '/' if is_dir else full
+        for line, pattern in patterns:
+            if glib_pattern_match(pattern, candidate):
+                return 'ignored: %s matches %r in seafile-ignore.txt' % (shown, line)
+        if ignore_symlinks and os.path.islink(full):
+            return 'ignored: %s is a symlink and ignore_symlinks=true' % shown
+        if is_dir:
+            if (st.st_dev, st.st_ino) in ancestors:
+                return 'ignored: %s links back to an enclosing directory (symlink cycle)' % shown
+            ancestors.add((st.st_dev, st.st_ino))
+    return 'tracked'
+
+
+def find_repo_for_path(repos, path):
+    '''Return the library whose worktree contains path; the deepest worktree wins.'''
+    # shortcut: compares abspath only, a path reached through a symlinked parent of the worktree is not found
+    path = abspath(path)
+    matches = [r for r in repos if r.worktree and
+               (path == abspath(r.worktree) or path.startswith(abspath(r.worktree).rstrip(os.sep) + os.sep))]
+    return max(matches, key=lambda r: len(abspath(r.worktree)), default=None)
+
+
+def dir_size(path):
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.lstat(join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def seaf_pause(args):
+    '''Pause auto sync'''
+
+    conf_dir = _conf_dir(args)
+
+    seconds = None
+    if args.duration:
+        try:
+            seconds = parse_duration(args.duration)
+        except ValueError as e:
+            print(e)
+            sys.exit(1)
+
+    resume_at = -1 if seconds is None else int(time.time()) + seconds
+    if not _set_pause(get_rpc_client(conf_dir), str(resume_at)):
+        print('Failed to pause auto sync')
+        sys.exit(1)
+
+    if seconds is None:
+        print('Auto sync paused until "seaf-cli resume"')
+    else:
+        print('Auto sync paused until %s' % format_timestamp(resume_at))
+
+
+def seaf_resume(args):
+    '''Resume auto sync'''
+
+    conf_dir = _conf_dir(args)
+
+    if not _set_pause(get_rpc_client(conf_dir), '0'):
+        print('Failed to resume auto sync')
+        sys.exit(1)
+    print('Auto sync resumed')
+
+
+def seaf_approve_upload(args):
+    '''Approve the upload of a held snapshot'''
+
+    conf_dir = _conf_dir(args)
+
+    seafile_rpc = get_rpc_client(conf_dir)
+    try:
+        # The daemon releases the hold only if it still names this snapshot.
+        approved = seafile_rpc.seafile_set_repo_property(
+            args.repo_id, UPLOAD_RELEASE_KEY, args.snapshot) == 0
+    except Exception:  # pysearpc raises NetworkError when the socket is missing
+        logging.debug('RPC failed', exc_info=True)
+        approved = False
+    if not approved:
+        print('Could not approve this snapshot. Run seaf-cli doctor and try again.')
+        sys.exit(1)
+    print('Upload approved')
+
+
+def seaf_explain(args):
+    '''Explain whether a local path is synced'''
+
+    conf_dir = _conf_dir(args)
+
+    seafile_rpc = get_rpc_client(conf_dir)
+    path = abspath(args.path)
+    repo = find_repo_for_path(seafile_rpc.get_repo_list(-1, -1), path)
+    if repo is None:
+        print('%s is not inside a synced library' % path)
+        sys.exit(1)
+
+    worktree = abspath(repo.worktree)
+    print('Library: %s (%s)' % (repo.name, repo.id))
+    print('Worktree: %s' % worktree)
+    print('Status: %s' % explain_path(
+        worktree, path,
+        ignore_symlinks=seafile_rpc.seafile_get_config('ignore_symlinks') == 'true',
+        sync_extra_temp_file=seafile_rpc.seafile_get_config('sync_extra_temp_file') == 'true'))
+
+
+def seaf_doctor(args):
+    '''Quick health report'''
+
+    conf_dir = _conf_dir(args)
+
+    log_dir = join(conf_dir, 'logs')
+    print('Log dir: %s (%.1f MB)' % (log_dir, dir_size(log_dir) / 1048576.0))
+
+    seafile_rpc = get_rpc_client(conf_dir)
+    try:
+        pause_until = seafile_rpc.seafile_get_config(PAUSE_KEY)
+        auto_sync_enabled = seafile_rpc.is_auto_sync_enabled()
+    except Exception as e:  # pysearpc raises NetworkError when the socket is missing
+        logging.debug('RPC failed', exc_info=True)
+        print('Daemon: not reachable (%s)' % e)
+        sys.exit(1)
+    print('Daemon: reachable')
+    if auto_sync_enabled:
+        print('Auto sync: enabled')
+    elif pause_until not in (None, '0', '-1'):
+        print('Auto sync: paused until %s' % format_timestamp(pause_until))
+    else:
+        print('Auto sync: paused')
+
+    repos = seafile_rpc.get_repo_list(-1, -1)
+    print('Libraries: %d' % len(repos))
+    for repo in repos:
+        task = seafile_rpc.get_repo_sync_task(repo.id)
+        if not repo.auto_sync:
+            state = 'auto sync disabled'
+        elif task is None:
+            state = 'waiting for sync'
+        elif task.state == 'error':
+            state = 'error: %s' % seafile_rpc.sync_error_id_to_str(task.error)
+        else:
+            state = task.state
+        held = seafile_rpc.get_repo_property(repo.id, UPLOAD_HOLD_KEY)
+        if held:
+            state += ', upload held, approve with: seaf-cli approve-upload %s %s' % (repo.id, held)
+        print('  {:<50s}\t{}'.format(repo.name, state))
+
+    sync_errors = seafile_rpc.get_file_sync_errors(0, args.sync_error_count)
+    print('File sync errors: %d shown' % len(sync_errors))
+    for sync_error in sync_errors:
+        print('  {:<19s}\t{:<24s}\t{:<36s}\t{}'.format(
+            format_timestamp(sync_error.timestamp), sync_error.repo_name or '',
+            sync_error.path or '/', seafile_rpc.sync_error_id_to_str(sync_error.err_id)))
+
+
 def main():
     ''' Main entry '''
 
@@ -1138,10 +1422,41 @@ def main():
     parser_config.add_argument('-k', '--key', help='configuration key', type=str)
     parser_config.add_argument('-v', '--value', help='configuration value (if provided, key is set to this value)', type=str, required=False)
 
+    # pause
+    parser_pause = subparsers.add_parser('pause', help='Pause auto sync')
+    parser_pause.set_defaults(func=seaf_pause)
+    parser_pause.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+    parser_pause.add_argument('--for', dest='duration', help='resume after e.g. 30m, 1h, 1h30m', type=str)
+
+    # resume
+    parser_resume = subparsers.add_parser('resume', help='Resume auto sync')
+    parser_resume.set_defaults(func=seaf_resume)
+    parser_resume.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+
+    # approve-upload
+    parser_approve = subparsers.add_parser('approve-upload', help='Approve the upload of a held snapshot')
+    parser_approve.set_defaults(func=seaf_approve_upload)
+    parser_approve.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+    parser_approve.add_argument('repo_id', help='library id shown by seaf-cli doctor', type=str)
+    parser_approve.add_argument('snapshot', help='held snapshot shown by seaf-cli doctor', type=str)
+
+    # explain
+    parser_explain = subparsers.add_parser('explain', help='Explain whether a local path is synced or ignored')
+    parser_explain.set_defaults(func=seaf_explain)
+    parser_explain.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+    parser_explain.add_argument('path', help='a path inside a synced library', type=str)
+
+    # doctor
+    parser_doctor = subparsers.add_parser('doctor', help='Quick health report')
+    parser_doctor.set_defaults(func=seaf_doctor)
+    parser_doctor.add_argument('-c', '--confdir', help='the config directory', type=str, required=confdir_required)
+    parser_doctor.add_argument('--sync-error-count', help='number of file sync errors to show', type=int, default=10)
+
     if len(sys.argv) == 1:
         print(parser.format_help())
         return
 
+    logging.basicConfig(level=logging.INFO, format='%(message)s')
     args = parser.parse_args()
     args.func(args)
 

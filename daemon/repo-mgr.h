@@ -34,6 +34,8 @@ typedef struct _SeafRepo SeafRepo;
 
 struct _ChangeSet;
 
+int seaf_repo_upload_held (SeafRepo *repo, const char *commit_id);
+
 /* The caller can use the properties directly. But the caller should
  * always write on repos via the API. 
  */
@@ -103,6 +105,8 @@ struct _SeafRepo {
 
     /* Detected file change set during indexing.
      * Added to here to avoid passing additional arguments. */
+    gint upload_held; /* atomic, for the RPC status display */
+    struct ChangeBurst *change_burst;
     struct _ChangeSet *changeset;
 
     /* Non-zero if periodic sync is set for this repo. */

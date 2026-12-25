@@ -73,7 +73,14 @@ create_repo_watch_info (const char *repo_id, const char *worktree)
 
     RepoWatchInfo *info = g_new0 (RepoWatchInfo, 1);
     info->status = status;
-    info->worktree = g_strdup(worktree);
+    /* FSEvents reports resolved paths (/tmp is /private/tmp), and event paths
+     * are made relative by stripping this prefix. */
+    char *real = realpath (worktree, NULL);
+    /* realpath returns the on-disk (often NFD) form; event paths are NFC. */
+    info->worktree = g_utf8_normalize (real ? real : worktree, -1, G_NORMALIZE_NFC);
+    if (!info->worktree)
+        info->worktree = g_strdup (worktree);
+    free (real);
     info->rename_info = g_new0 (RenameInfo, 1);
 
     return info;
@@ -84,7 +91,7 @@ free_repo_watch_info (RepoWatchInfo *info)
 {
     wt_status_unref (info->status);
     g_free (info->worktree);
-    g_free (info->rename_info->old_path);
+    unset_rename_processing_state (info->rename_info);
     g_free (info->rename_info);
     g_free (info);
 }
@@ -258,19 +265,12 @@ add_event_to_queue (WTStatus *status,
 
     seaf_debug ("Adding event: %s, %s %s\n", name, path, new_path?new_path:"");
 
-    pthread_mutex_lock (&status->q_lock);
-    g_queue_push_tail (status->event_q, event);
-    pthread_mutex_unlock (&status->q_lock);
+    if (wt_status_push_event (status, event) == WT_PUSH_OVERFLOW)
+        seaf_warning ("[wt mon] Event queue of repo %.8s is full, "
+                      "dropping events until a full rescan.\n", status->repo_id);
 
-    if (type == WT_EVENT_CREATE_OR_UPDATE) {
-        pthread_mutex_lock (&status->ap_q_lock);
-
-        char *last = g_queue_peek_tail (status->active_paths);
-        if (!last || strcmp(last, path) != 0)
-            g_queue_push_tail (status->active_paths, g_strdup(path));
-
-        pthread_mutex_unlock (&status->ap_q_lock);
-    }
+    if (type == WT_EVENT_CREATE_OR_UPDATE)
+        wt_status_push_active_path (status, path);
 }
 
 static void
@@ -395,6 +395,28 @@ process_one_event (const char* eventPath,
 }
 #endif
 
+/* Path relative to worktree (NFC, no trailing slash), or NULL if outside it. */
+static char *
+relative_event_path (const char *worktree, const char *event_path)
+{
+    char *nfc = g_utf8_normalize (event_path, -1, G_NORMALIZE_NFC);
+    char *wt = g_utf8_normalize (worktree, -1, G_NORMALIZE_NFC);
+    char *ret = NULL;
+    size_t n = wt ? strlen (wt) : 0;
+    if (nfc && wt && strncmp (nfc, wt, n) == 0 && (nfc[n] == '/' || nfc[n] == 0)) {
+        const char *rel = nfc + n;
+        while (*rel == '/')
+            rel++;
+        ret = g_strdup (rel);
+        size_t len = strlen (ret);
+        while (len > 0 && ret[len - 1] == '/')
+            ret[--len] = 0;
+    }
+    g_free (nfc);
+    g_free (wt);
+    return ret;
+}
+
 static void
 stream_callback (ConstFSEventStreamRef streamRef,
                       void *clientCallBackInfo,
@@ -418,6 +440,24 @@ stream_callback (ConstFSEventStreamRef streamRef,
     for (i = 0; i < numEvents; i++) {
         seaf_debug("%ld Change %llu in %s, flags %x\n", (long)CFRunLoopGetCurrent(),
                    eventIds[i], paths[i], eventFlags[i]);
+        if (eventFlags[i] & kFSEventStreamEventFlagMustScanSubDirs) {
+            /* Coalesced events for one subtree only need that subtree scanned.
+             * Dropped events, a half-seen rename, or anything we can't place
+             * rescan the library. */
+            char *sub = NULL;
+            if (!info->rename_info->processing &&
+                !(eventFlags[i] & (kFSEventStreamEventFlagUserDropped |
+                                   kFSEventStreamEventFlagKernelDropped)))
+                sub = relative_event_path (info->worktree, paths[i]);
+            unset_rename_processing_state (info->rename_info);
+            if (sub && sub[0] != 0)
+                add_event_to_queue (info->status, WT_EVENT_SCAN_DIR, sub, NULL);
+            else
+                add_event_to_queue (info->status, WT_EVENT_OVERFLOW, "", NULL);
+            g_free (sub);
+            g_atomic_int_set (&info->status->last_changed, (gint)time(NULL));
+            continue;
+        }
         process_one_event (paths[i], info, info->worktree,
                            eventIds[i], eventFlags[i], i==(numEvents - 1));
     }
