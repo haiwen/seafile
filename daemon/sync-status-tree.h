@@ -21,7 +21,7 @@ sync_status_tree_add (struct SyncStatusTree *tree,
 
 /*
  * Delete a path from the tree. If directory becomes empty after the deletion,
- * it will be deleted too. All empty direcotries along the path will be deleted.
+ * it will be deleted too. All empty directories along the path will be deleted.
  */
 void
 sync_status_tree_del (struct SyncStatusTree *tree,

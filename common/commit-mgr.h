@@ -112,7 +112,7 @@ seaf_commit_manager_add_commit (SeafCommitManager *mgr, SeafCommit *commit);
 
 /**
  * Delete a commit from commit manager and permanently remove it from disk.
- * A commit object to be deleted should have ref cournt <= 1.
+ * A commit object to be deleted should have ref count <= 1.
  * Not MT safe.
  */
 void

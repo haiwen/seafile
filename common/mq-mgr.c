@@ -33,7 +33,7 @@ seaf_mq_manager_publish_notification (SeafMqManager *mgr, const char *type, cons
     const char *chan = SEAFILE_NOTIFY_CHAN;
     GAsyncQueue *async_queue = g_hash_table_lookup (mgr->priv->chans, chan);
     if (!async_queue) {
-        seaf_warning ("Unkonwn message channel %s.\n", chan);
+        seaf_warning ("Unknown message channel %s.\n", chan);
         return;
     }
 
@@ -55,7 +55,7 @@ seaf_mq_manager_pop_message (SeafMqManager *mgr)
     const char *chan = SEAFILE_NOTIFY_CHAN;
     GAsyncQueue *async_queue = g_hash_table_lookup (mgr->priv->chans, chan);
     if (!async_queue) {
-        seaf_warning ("Unkonwn message channel %s.\n", chan);
+        seaf_warning ("Unknown message channel %s.\n", chan);
         return NULL;
     }
 

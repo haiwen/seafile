@@ -144,7 +144,7 @@ def test_delete():
 '''
 Case rename test:
 rename a dir from 'test' to 'TEST'
-disalbe auto sync; rename the dir from 'TEST' to 'test'; enable auto sync.
+disable auto sync; rename the dir from 'TEST' to 'test'; enable auto sync.
 '''
 def test_case_rename():
     test_util.set_test_root('test_case_rename')

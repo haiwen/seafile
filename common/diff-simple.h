@@ -69,7 +69,7 @@ diff_index (const char *repo_id, int version,
 /*
  * @fold_dir_diff: if TRUE, only the top level directory will be included
  *                 in the diff result if a directory with files is added or removed.
- *                 Otherwise all the files in the direcotory will be recursively
+ *                 Otherwise all the files in the directory will be recursively
  *                 included in the diff result.
  */
 int

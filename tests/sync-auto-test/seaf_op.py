@@ -7,7 +7,7 @@ Subcommands:
     init:           create config files for seafile client
     start:          start and run seafile client as daemon
     stop:           stop seafile client
-    list:           list local liraries
+    list:           list local libraries
     status:         show syncing status
     download:       download a library from seafile server
     sync:           synchronize an existing folder with a library in
@@ -105,7 +105,7 @@ def _check_seafile():
 
 def run_argv(argv, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False, wait=True):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
     with open(os.devnull, 'w') as devnull:

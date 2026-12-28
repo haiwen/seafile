@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: UTF-8
 
-'''This scirpt builds the seafile server tarball.
+'''This script builds the seafile server tarball.
 
 Some notes:
 
@@ -36,7 +36,7 @@ import atexit
 ### Global variables
 ####################
 
-# command line configuartion
+# command line configuration
 conf = {}
 
 # key names in the conf dictionary.
@@ -98,7 +98,7 @@ def error(msg=None, usage=None):
 
 def run_argv(argv, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
     with open(os.devnull, 'w') as devnull:
@@ -174,7 +174,7 @@ class Project(object):
         raise NotImplementedError
 
     def get_source_commit_id(self):
-        '''By convetion, we record the commit id of the source code in the
+        '''By convention, we record the commit id of the source code in the
         file "<projdir>/latest_commit"
 
         '''

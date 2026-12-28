@@ -112,7 +112,7 @@ static SyncErrorInfo sync_error_info_tbl[] = {
     {
         SYNC_ERROR_ID_UNHANDLED_REDIRECT,
         SYNC_ERROR_LEVEL_NETWORK,
-        "Unhandled http redirect from server. Please check server cofiguration"
+        "Unhandled http redirect from server. Please check server configuration"
     },
     {
         SYNC_ERROR_ID_SERVER,

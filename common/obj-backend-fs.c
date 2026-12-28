@@ -190,7 +190,7 @@ out:
 
 #ifdef __APPLE__
     /*
-     * OS X garantees an existence of obj_path always exists,
+     * OS X guarantees an existence of obj_path always exists,
      * even when the system crashes.
      */
     if (rename (tmp_path, obj_path) < 0) {

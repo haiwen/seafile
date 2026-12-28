@@ -31,7 +31,7 @@ BUILDDIR = join(os.getcwd(), "../../../")
 ####################
 ### Global variables
 ####################
-# command line configuartion
+# command line configuration
 conf = {}
 
 # key names in the conf dictionary.
@@ -104,7 +104,7 @@ def error(msg=None, usage=None):
 
 def run_argv(argv, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
     info('running %s, cwd=%s' % (' '.join(['"{}"'.format(a) for a in argv]), cwd or os.getcwd()))
@@ -222,7 +222,7 @@ class Project(object):
         raise NotImplementedError
 
     def get_source_commit_id(self):
-        '''By convetion, we record the commit id of the source code in the
+        '''By convention, we record the commit id of the source code in the
         file "<projdir>/latest_commit"
 
         '''
@@ -533,7 +533,7 @@ def copy_shared_libs():
 
 def change_rpaths():
     """
-    Chagne the rpath of the referenced dylibs so the app can be relocated
+    Change the rpath of the referenced dylibs so the app can be relocated
     anywhere in the user's system.
     See:
       - https://blogs.oracle.com/dipol/entry/dynamic_libraries_rpath_and_mac

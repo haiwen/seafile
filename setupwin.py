@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 # coding: UTF-8
 
-'''This scirpt is used to bundle all needed files into the destdir to
-faciliate windows development.
+'''This script is used to bundle all needed files into the destdir to
+facilitate windows development.
 
 '''
 
@@ -75,7 +75,7 @@ def which(prog):
 
 def run(cmdline, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
     info('running %s, cwd=%s' % (cmdline, cwd if cwd else os.getcwd()))

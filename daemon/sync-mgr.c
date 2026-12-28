@@ -578,7 +578,7 @@ transition_sync_state (SyncTask *task, int new_state)
             need_notify_sync(task->repo))
             notify_sync (task->repo, (info->multipart_upload && !info->end_multipart_upload));
 
-        /* If we're in the process of uploading large set of files, they'll be splitted
+        /* If we're in the process of uploading large set of files, they'll be split
          * into multiple batches for upload. We want to immediately start the next batch
          * after previous one is done.
          */
@@ -589,7 +589,7 @@ transition_sync_state (SyncTask *task, int new_state)
             return;
         }
 
-        /* If file error levels occured during sync, the whole sync process can still finish
+        /* If file error levels occurred during sync, the whole sync process can still finish
          * with DONE state. But we need to notify the user about this error in the interface.
          * Such file level errors are set with seaf_sync_manager_set_task_error_code().
          */
@@ -1689,7 +1689,7 @@ http_fileserver_url (const char *url)
     if (strlen(url) <= strlen("http://"))
         return g_strdup(url);
 
-    /* Skip protocol schem. */
+    /* Skip protocol scheme. */
     host = url + strlen("http://");
 
     colon = strrchr (host, ':');
@@ -1829,7 +1829,7 @@ http_notification_url (const char *url)
     if (strlen(url) <= strlen("http://"))
         return g_strdup(url);
 
-    /* Skip protocol schem. */
+    /* Skip protocol scheme. */
     host = url + strlen("http://");
 
     colon = strrchr (host, ':');

@@ -210,7 +210,7 @@ http_fileserver_url (const char *url)
     if (strlen(url) <= strlen("http://"))
         return g_strdup(url);
 
-    /* Skip protocol schem. */
+    /* Skip protocol scheme. */
     host = url + strlen("http://");
 
     colon = strrchr (host, ':');
