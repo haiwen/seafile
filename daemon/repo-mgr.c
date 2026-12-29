@@ -6,6 +6,8 @@
 #ifdef WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include "dir-ancestry.h"
 #endif
 
 #include <pthread.h>
@@ -28,6 +30,7 @@
 #include "index/cache-tree.h"
 #include "diff-simple.h"
 #include "change-set.h"
+#include "change-burst.h"
 
 #include "db.h"
 
@@ -101,7 +104,7 @@ static void seaf_repo_manager_del_repo_property (SeafRepoManager *manager,
                                                  const char *repo_id);
 
 static int save_branch_repo_map (SeafRepoManager *manager, SeafBranch *branch);
-static void save_repo_property (SeafRepoManager *manager,
+static int save_repo_property (SeafRepoManager *manager,
                                 const char *repo_id,
                                 const char *key, const char *value);
 
@@ -1195,6 +1198,7 @@ seaf_repo_free (SeafRepo *repo)
 {
     if (repo->head) seaf_branch_unref (repo->head);
 
+    g_free (repo->change_burst);
     g_free (repo->name);
     g_free (repo->desc);
     g_free (repo->category);
@@ -1759,9 +1763,8 @@ add_file (const char *repo_id,
                               path,
                               NULL);
         }
-    } else {
+    } else if (wt_defer_path (*remain_files, path)) {
         *total_size += (gint64)(st->st_size);
-        g_queue_push_tail (*remain_files, g_strdup(path));
     }
 
     if (ret < 0) {
@@ -1799,8 +1802,13 @@ typedef struct AddParams {
 
 static int
 add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
-                   AddParams *params, gboolean ignored)
+                   AddParams *params, gboolean ignored,
+                   const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, st, parent))
+        return 0;
+
     AddOptions *options = params->options;
     GDir *dir;
     const char *dname;
@@ -1814,6 +1822,22 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         return 0;
     }
 
+    /* Ignored subtrees are never indexed; one entry on the topmost ignored
+     * dir lets status lookups cover its descendants without walking them. */
+    if (ignored) {
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              params->repo_id,
+                                              path,
+                                              S_IFDIR,
+                                              SYNC_STATUS_IGNORED,
+                                              TRUE);
+        return 0;
+    }
+
+    if (options && options->startup_scan)
+        seaf_sync_manager_clear_ignored_path (seaf->sync_mgr,
+                                              params->repo_id, path);
+
     dir = g_dir_open (full_path, 0, NULL);
     if (!dir) {
         seaf_warning ("Failed to open dir %s: %s.\n", full_path, strerror(errno));
@@ -1824,10 +1848,8 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                               S_IFDIR,
                                               SYNC_STATUS_ERROR,
                                               TRUE);
-        if (!ignored) {
-            send_file_sync_error_notification (params->repo_id, NULL, path,
-                                               SYNC_ERROR_ID_INDEX_ERROR);
-        }
+        send_file_sync_error_notification (params->repo_id, NULL, path,
+                                           SYNC_ERROR_ID_INDEX_ERROR);
         return 0;
     }
 
@@ -1864,10 +1886,10 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
             continue;
         }
 
-        if (ignored || should_ignore(full_path, dname, params->ignore_list)) {
+        if (should_ignore(full_path, dname, params->ignore_list)) {
             if (options && options->startup_scan) {
                 if (S_ISDIR(sub_st.st_mode))
-                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE);
+                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE, &current);
                 else
                     seaf_sync_manager_update_active_path (seaf->sync_mgr,
                                                           params->repo_id,
@@ -1884,7 +1906,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         ++n;
 
         if (S_ISDIR(sub_st.st_mode))
-            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE);
+            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE, &current);
         else if (S_ISREG(sub_st.st_mode))
             add_file (params->repo_id,
                       params->version,
@@ -1902,16 +1924,6 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         g_free (full_subpath);
     }
     g_dir_close (dir);
-
-    if (ignored) {
-        seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                              params->repo_id,
-                                              path,
-                                              S_IFDIR,
-                                              SYNC_STATUS_IGNORED,
-                                              TRUE);
-        return 0;
-    }
 
     if (options)
         is_writable = is_path_writable(params->repo_id,
@@ -1951,7 +1963,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                   NULL);
             }
         } else
-            g_queue_push_tail (*(params->remain_files), g_strdup(path));
+            wt_defer_path (*(params->remain_files), path);
     }
 
     return 0;
@@ -2026,7 +2038,11 @@ add_recursive (const char *repo_id,
             .options = options,
         };
 
-        add_dir_recursive (path, full_path, &st, &params, FALSE);
+        DirAncestor *frames = NULL;
+        const DirAncestor *parent = path[0] ?
+            enclosing_directories (worktree, path, &frames) : NULL;
+        add_dir_recursive (path, full_path, &st, &params, FALSE, parent);
+        free (frames);
     }
 
     g_free (full_path);
@@ -2227,7 +2243,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                   NULL);
             }
         } else
-            g_queue_push_tail (*(params->remain_files), g_strdup(path));
+            wt_defer_path (*(params->remain_files), path);
     }
 
     return ret;
@@ -2378,6 +2394,118 @@ check_locked_file_before_remove (LockedFileSet *fset, const char *path)
 #endif
 }
 
+/* Rules on an enclosing folder cover everything below it, as in a scan.
+ * The path is not looked up on disk, so it may already be gone. */
+static gboolean
+path_matches_ignore_rules (const char *worktree, const char *path,
+                           gboolean is_dir, GList *ignore_list)
+{
+    if (!ignore_list || path[0] == 0)
+        return FALSE;
+
+    GString *full_path = g_string_new (worktree);
+    const char *name = path, *slash;
+    gboolean ret = FALSE;
+    GList *p;
+
+    g_string_append_c (full_path, '/');
+    while (name && !ret) {
+        slash = strchr (name, '/');
+        g_string_append_len (full_path, name,
+                             slash ? slash - name + 1 : (gssize)strlen(name));
+        if (!slash && is_dir)
+            g_string_append_c (full_path, '/');
+        for (p = ignore_list; p && !ret; p = p->next)
+            ret = g_pattern_match_string (p->data, full_path->str);
+        name = slash ? slash + 1 : NULL;
+    }
+
+    g_string_free (full_path, TRUE);
+    return ret;
+}
+
+/* Entries below @dir are contiguous in the index. Returns the first position. */
+static unsigned int
+first_index_entry_below (struct index_state *istate, const char *dir)
+{
+    char *prefix = g_strconcat (dir, "/", NULL);
+    int pos = index_name_pos (istate, prefix, strlen(prefix));
+    g_free (prefix);
+    return pos < 0 ? -pos - 1 : pos;
+}
+
+static gboolean
+is_index_entry_below (struct index_state *istate, unsigned int pos, const char *dir)
+{
+    size_t len = strlen(dir);
+    return pos < istate->cache_nr &&
+        strncmp (istate->cache[pos]->name, dir, len) == 0 &&
+        istate->cache[pos]->name[len] == '/';
+}
+
+/* An excluded entry that is gone locally counts as not checked out, so its
+ * server copy also survives a later removal of the rule. */
+static void
+keep_server_copy (struct index_state *istate, struct cache_entry *ce)
+{
+    if (ce->ce_ctime.sec != 0) {
+        ce->ce_ctime.sec = 0;
+        istate->cache_changed = 1;
+    }
+}
+
+static void
+keep_server_copies (struct index_state *istate, const char *worktree,
+                    const char *path, GList *ignore_list)
+{
+    struct cache_entry *ce;
+    unsigned int i;
+
+    if (!ignore_list)
+        return;
+
+    ce = index_name_exists (istate, path, strlen(path), 0);
+    if (ce && path_matches_ignore_rules (worktree, ce->name,
+                                         S_ISDIR (ce->ce_mode), ignore_list))
+        keep_server_copy (istate, ce);
+
+    for (i = first_index_entry_below (istate, path);
+         is_index_entry_below (istate, i, path); ++i) {
+        ce = istate->cache[i];
+        if (path_matches_ignore_rules (worktree, ce->name,
+                                       S_ISDIR (ce->ce_mode), ignore_list))
+            keep_server_copy (istate, ce);
+    }
+}
+
+/* Whether excluded files are tracked below @dir. With @new_dir, only count
+ * those that would no longer be excluded after moving there. */
+static gboolean
+has_ignored_entries (struct index_state *istate, const char *worktree,
+                     const char *dir, const char *new_dir, GList *ignore_list)
+{
+    gboolean ret = FALSE;
+    unsigned int i;
+
+    if (!ignore_list)
+        return FALSE;
+
+    for (i = first_index_entry_below (istate, dir);
+         !ret && is_index_entry_below (istate, i, dir); ++i) {
+        struct cache_entry *ce = istate->cache[i];
+        gboolean is_dir = S_ISDIR (ce->ce_mode);
+
+        ret = path_matches_ignore_rules (worktree, ce->name, is_dir, ignore_list);
+        if (ret && new_dir) {
+            char *new_path = g_strconcat (new_dir, ce->name + strlen(dir), NULL);
+            ret = !path_matches_ignore_rules (worktree, new_path, is_dir, ignore_list);
+            g_free (new_path);
+        }
+    }
+
+    return ret;
+}
+
 static void
 remove_deleted (struct index_state *istate, const char *worktree, const char *prefix,
                 GList *ignore_list, LockedFileSet *fset,
@@ -2390,13 +2518,18 @@ remove_deleted (struct index_state *istate, const char *worktree, const char *pr
     unsigned int i;
     SeafStat st;
     int ret;
-    gboolean not_exist;
+    gboolean not_exist, is_dir;
 
     char *full_prefix = g_strconcat (prefix, "/", NULL);
     int len = strlen(full_prefix);
 
     for (i = 0; i < istate->cache_nr; ++i) {
         ce = ce_array[i];
+
+        /* Cheapest check first: subfolder rescans walk the whole index. */
+        if (prefix[0] != 0 && strcmp (ce->name, prefix) != 0 &&
+            strncmp (ce->name, full_prefix, len) != 0)
+            continue;
 
         if (!is_path_writable (repo_id, is_repo_ro, ce->name))
             continue;
@@ -2407,17 +2540,22 @@ remove_deleted (struct index_state *istate, const char *worktree, const char *pr
             continue;
         }
 
-        if (prefix[0] != 0 && strcmp (ce->name, prefix) != 0 &&
-            strncmp (ce->name, full_prefix, len) != 0)
-            continue;
-
         snprintf (path, SEAF_PATH_MAX, "%s/%s", worktree, ce->name);
         not_exist = FALSE;
         ret = seaf_stat (path, &st);
-        if (ret < 0 && errno == ENOENT)
+        /* ENOTDIR: a parent folder was replaced by a file. */
+        if (ret < 0 && (errno == ENOENT || errno == ENOTDIR))
             not_exist = TRUE;
 
-        if (S_ISDIR (ce->ce_mode)) {
+        is_dir = S_ISDIR (ce->ce_mode);
+        if ((not_exist || (ret == 0 && (is_dir || !S_ISREG (st.st_mode)))) &&
+            path_matches_ignore_rules (worktree, ce->name, is_dir, ignore_list)) {
+            if (not_exist)
+                keep_server_copy (istate, ce);
+            continue;
+        }
+
+        if (is_dir) {
             if (ce->ce_ctime.sec != 0 || ce_stage(ce) != 0) {
                 if (not_exist || (ret == 0 && !S_ISDIR (st.st_mode))) {
                     /* Add to changeset only if dir is removed. */
@@ -2485,7 +2623,8 @@ scan_worktree_for_changes (struct index_state *istate, SeafRepo *repo,
 }
 
 static gboolean
-check_full_path_ignore (const char *worktree, const char *path, GList *ignore_list)
+check_full_path_ignore (struct index_state *istate, const char *worktree,
+                        const char *path, GList *ignore_list)
 {
     char **tokens;
     guint i;
@@ -2502,9 +2641,21 @@ check_full_path_ignore (const char *worktree, const char *path, GList *ignore_li
         }
     }
 
+    if (!ignore_list)
+        goto out;
+
     char *full_path = g_build_path ("/", worktree, path, NULL);
-    if (seaf_repo_check_ignore_file (ignore_list, full_path))
-        ret = TRUE;
+    struct cache_entry *ce;
+    SeafStat st;
+    if (seaf_stat (full_path, &st) == 0)
+        ret = path_matches_ignore_rules (worktree, path, S_ISDIR(st.st_mode), ignore_list);
+    else if ((ce = index_name_exists (istate, path, strlen(path), 0)) != NULL)
+        ret = path_matches_ignore_rules (worktree, path, S_ISDIR(ce->ce_mode), ignore_list);
+    else
+        /* A path that is gone and not indexed may have been either type. */
+        ret = path_matches_ignore_rules (worktree, path, TRUE, ignore_list) ||
+            (!is_index_entry_below (istate, first_index_entry_below (istate, path), path) &&
+             path_matches_ignore_rules (worktree, path, FALSE, ignore_list));
     g_free (full_path);
 
 out:
@@ -2566,7 +2717,7 @@ add_path_to_index (SeafRepo *repo, struct index_state *istate,
         g_free (full_dir);
     }
 
-    if (check_full_path_ignore (repo->worktree, path, ignore_list))
+    if (check_full_path_ignore (istate, repo->worktree, path, ignore_list))
         return 0;
 
     full_path = g_build_filename (repo->worktree, path, NULL);
@@ -2634,7 +2785,7 @@ add_path_to_index (SeafRepo *repo, struct index_state *istate,
         g_free (full_dir);
     }
 
-    if (path[0] != 0 && check_full_path_ignore (repo->worktree, path, ignore_list))
+    if (path[0] != 0 && check_full_path_ignore (istate, repo->worktree, path, ignore_list))
         return 0;
 
     remove_deleted (istate, repo->worktree, path, ignore_list, NULL,
@@ -2673,7 +2824,13 @@ add_remain_files (SeafRepo *repo, struct index_state *istate,
     SeafStat st;
     struct cache_entry *ce;
 
-    while ((path = g_queue_pop_head (remain_files)) != NULL) {
+    while (g_queue_peek_head (remain_files) != NULL) {
+        path = g_queue_pop_head (remain_files);
+        /* Rules may have changed while an earlier batch was uploading. */
+        if (ignore_list && check_full_path_ignore (istate, repo->worktree, path, ignore_list)) {
+            g_free (path);
+            continue;
+        }
         full_path = g_build_filename (repo->worktree, path, NULL);
         if (seaf_stat (full_path, &st) < 0) {
             seaf_warning ("Failed to stat %s: %s.\n", full_path, strerror(errno));
@@ -3013,6 +3170,45 @@ scan_subtree_for_deletion (const char *repo_id,
 }
 #endif
 
+/* Stage the removal of a path that is gone from the worktree. */
+static void
+remove_path_from_index (SeafRepo *repo, struct index_state *istate,
+                        const char *path, GList *ignore_list,
+                        LockedFileSet *fset, GList **scanned_del_dirs)
+{
+    gboolean not_found = FALSE;
+
+    if (has_ignored_entries (istate, repo->worktree, path, NULL, ignore_list)) {
+        /* Drop entries one by one to keep the excluded ones. */
+        remove_deleted (istate, repo->worktree, path, ignore_list, fset,
+                        repo->id, repo->is_readonly, repo->changeset);
+        return;
+    }
+
+    remove_from_index_with_prefix (istate, path, &not_found);
+    if (not_found)
+        scan_subtree_for_deletion (repo->id,
+                                   istate,
+                                   repo->worktree, path,
+                                   ignore_list, fset,
+                                   repo->is_readonly,
+                                   scanned_del_dirs,
+                                   repo->changeset);
+
+    remove_from_changeset (repo->changeset,
+                           DIFF_STATUS_DELETED,
+                           path,
+                           FALSE,
+                           NULL);
+}
+
+static void
+end_multipart_upload (SeafRepo *repo)
+{
+    SyncInfo *info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
+    info->end_multipart_upload = TRUE;
+}
+
 /* Return TRUE if the caller should stop processing next event. */
 static gboolean
 handle_add_files (SeafRepo *repo, struct index_state *istate,
@@ -3051,6 +3247,9 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
             if (remain_files) {
                 if (g_queue_get_length (remain_files) == 0) {
                     g_queue_free (remain_files);
+                    if (event->replay)
+                        end_multipart_upload (repo);
+                    wt_event_free (event);
                     return TRUE;
                 }
 
@@ -3067,7 +3266,15 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
                 if (!info->multipart_upload) {
                     info->multipart_upload = TRUE;
                     info->total_bytes = *total_size;
+                } else if (event->replay) {
+                    /* Each replay sees only part of what is left. */
+                    info->total_bytes = MAX (info->total_bytes,
+                                             info->uploaded_bytes + *total_size);
                 }
+            } else {
+                if (event->replay)
+                    end_multipart_upload (repo);
+                wt_event_free (event);
             }
 
             return TRUE;
@@ -3078,17 +3285,23 @@ handle_add_files (SeafRepo *repo, struct index_state *istate,
         add_remain_files (repo, istate, crypt, event->remain_files,
                           ignore_list, total_size);
         if (g_queue_get_length (event->remain_files) != 0) {
+            if (!g_queue_peek_head (event->remain_files)) {
+                /* End the current batch and replay the directory against
+                 * the updated index. No unbounded list of remaining paths. */
+                g_queue_free (event->remain_files);
+                event->remain_files = NULL;
+                /* Keep the multipart upload going: the replay ends it. */
+                event->replay = TRUE;
+            }
             pthread_mutex_lock (&status->q_lock);
             g_queue_push_head (status->event_q, event);
             pthread_mutex_unlock (&status->q_lock);
             return TRUE;
         } else {
-            info = seaf_sync_manager_get_sync_info (seaf->sync_mgr, repo->id);
-            info->end_multipart_upload = TRUE;
+            end_multipart_upload (repo);
+            wt_event_free (event);
             return TRUE;
         }
-        if (*total_size >= MAX_COMMIT_SIZE)
-            return TRUE;
     }
 
     return FALSE;
@@ -3422,8 +3635,14 @@ update_active_path_recursive (SeafRepo *repo,
                               const char *path,
                               struct index_state *istate,
                               GList *ignore_list,
-                              gboolean ignored)
+                              gboolean ignored,
+                              const struct stat *dir_st,
+                              const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, dir_st, parent))
+        return;
+
     GDir *dir;
     GError *error = NULL;
     const char *name;
@@ -3431,6 +3650,18 @@ update_active_path_recursive (SeafRepo *repo,
     char *full_path, *full_sub_path, *sub_path;
     struct stat st;
     gboolean ignore_sub;
+
+    /* Same pruning as add_dir_recursive: mark the topmost ignored dir only. */
+    if (ignored) {
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              repo->id,
+                                              path,
+                                              S_IFDIR,
+                                              SYNC_STATUS_IGNORED,
+                                              TRUE);
+        return;
+    }
+    seaf_sync_manager_clear_ignored_path (seaf->sync_mgr, repo->id, path);
 
     full_path = g_build_filename(repo->worktree, path, NULL);
 
@@ -3449,9 +3680,7 @@ update_active_path_recursive (SeafRepo *repo,
         sub_path = g_strconcat (path, "/", dname, NULL);
         full_sub_path = g_strconcat (full_path, "/", dname, NULL);
 
-        ignore_sub = FALSE;
-        if (ignored || should_ignore(full_path, dname, ignore_list))
-            ignore_sub = TRUE;
+        ignore_sub = should_ignore(full_path, dname, ignore_list);
 
         if (seaf->ignore_symlinks && is_symlink(full_sub_path)) {
             g_free (dname);
@@ -3470,7 +3699,7 @@ update_active_path_recursive (SeafRepo *repo,
 
         if (S_ISDIR(st.st_mode)) {
             update_active_path_recursive (repo, sub_path, istate, ignore_list,
-                                          ignore_sub);
+                                          ignore_sub, &st, &current);
         } else if (S_ISREG(st.st_mode)) {
             update_active_file (repo, sub_path, &st, istate,
                                 ignore_sub);
@@ -3492,28 +3721,19 @@ update_active_path_recursive (SeafRepo *repo,
         return;
 
     if (n == 0 && path[0] != 0) {
-        if (ignored) {
-            seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                                  repo->id,
-                                                  path,
-                                                  S_IFDIR,
-                                                  SYNC_STATUS_IGNORED,
-                                                  TRUE);
-        } else {
-            /* There is no need to update an empty dir. */
-            SyncStatus status;
-            struct cache_entry *ce = index_name_exists(istate, path, strlen(path), 0);
-            if (!ce)
-                status = SYNC_STATUS_SYNCING;
-            else
-                status = SYNC_STATUS_SYNCED;
-            seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                                  repo->id,
-                                                  path,
-                                                  S_IFDIR,
-                                                  status,
-                                                  TRUE);
-        }
+        /* There is no need to update an empty dir. */
+        SyncStatus status;
+        struct cache_entry *ce = index_name_exists(istate, path, strlen(path), 0);
+        if (!ce)
+            status = SYNC_STATUS_SYNCING;
+        else
+            status = SYNC_STATUS_SYNCED;
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              repo->id,
+                                              path,
+                                              S_IFDIR,
+                                              status,
+                                              TRUE);
     }
 }
 
@@ -3532,7 +3752,7 @@ process_active_path (SeafRepo *repo, const char *path,
         return;
     }
 
-    if (check_full_path_ignore (repo->worktree, path, ignore_list))
+    if (check_full_path_ignore (istate, repo->worktree, path, ignore_list))
         ignored = TRUE;
 
     if (S_ISREG(st.st_mode)) {
@@ -3541,7 +3761,16 @@ process_active_path (SeafRepo *repo, const char *path,
             update_active_file (repo, path, &st, istate, ignored);
         }
     } else {
+#ifdef WIN32
         update_active_path_recursive (repo, path, istate, ignore_list, ignored);
+#else
+        DirAncestor *frames = NULL;
+        const DirAncestor *parent = path[0] ?
+            enclosing_directories (repo->worktree, path, &frames) : NULL;
+        update_active_path_recursive (repo, path, istate, ignore_list, ignored,
+                                      &st, parent);
+        free (frames);
+#endif
     }
 
     g_free (fullpath);
@@ -3592,6 +3821,10 @@ update_path_sync_status (SeafRepo *repo, WTStatus *status,
     while (1) {
         pthread_mutex_lock (&status->ap_q_lock);
         path = g_queue_pop_head (status->active_paths);
+#ifdef __APPLE__
+        if (path)
+            status->ap_bytes -= strlen (path) + 1 + sizeof(GList);
+#endif
         pthread_mutex_unlock (&status->ap_q_lock);
 
         if (!path)
@@ -3683,16 +3916,38 @@ handle_rename (SeafRepo *repo, struct index_state *istate,
         return;
     }
 
-    src_ignored = check_full_path_ignore(repo->worktree, event->path, ignore_list);
-    dst_ignored = check_full_path_ignore(repo->worktree, event->new_path, ignore_list);
+    src_ignored = check_full_path_ignore (istate, repo->worktree, event->path, ignore_list);
+    dst_ignored = check_full_path_ignore (istate, repo->worktree, event->new_path, ignore_list);
+
+    if (src_ignored)
+        keep_server_copies (istate, repo->worktree, event->path, ignore_list);
 
     /* If the destination path is ignored, just remove the source path. */
     if (dst_ignored) {
         if (!src_ignored &&
             !is_seafile_backup_file (event->new_path) &&
-            check_locked_file_before_remove (fset, event->path)) {
+            check_locked_file_before_remove (fset, event->path))
+            remove_path_from_index (repo, istate, event->path, ignore_list,
+                                    fset, scanned_del_dirs);
+        return;
+    }
+
+    /* Now the destination path is not ignored. */
+
+    if (!src_ignored && !ignore_xlsx_update (event->path, event->new_path) &&
+        check_locked_file_before_remove (fset, event->path)) {
+        /* A rename replaces the destination and moves the whole source. Don't
+         * use it if that would drop or expose excluded server files. */
+        gboolean can_rename =
+            !has_ignored_entries (istate, repo->worktree, event->path,
+                                  event->new_path, ignore_list) &&
+            !has_ignored_entries (istate, repo->worktree, event->new_path,
+                                  NULL, ignore_list);
+
+        if (can_rename) {
             not_found = FALSE;
-            remove_from_index_with_prefix (istate, event->path, &not_found);
+            rename_index_entries (istate, event->path, event->new_path, &not_found,
+                                  NULL, NULL);
             if (not_found)
                 scan_subtree_for_deletion (repo->id,
                                            istate,
@@ -3701,31 +3956,9 @@ handle_rename (SeafRepo *repo, struct index_state *istate,
                                            repo->is_readonly,
                                            scanned_del_dirs,
                                            repo->changeset);
-
-            remove_from_changeset (repo->changeset,
-                                   DIFF_STATUS_DELETED,
-                                   event->path,
-                                   FALSE,
-                                   NULL);
-        }
-        return;
-    }
-
-    /* Now the destination path is not ignored. */
-
-    if (!src_ignored && !ignore_xlsx_update (event->path, event->new_path) &&
-        check_locked_file_before_remove (fset, event->path)) {
-        not_found = FALSE;
-        rename_index_entries (istate, event->path, event->new_path, &not_found,
-                              NULL, NULL);
-        if (not_found)
-            scan_subtree_for_deletion (repo->id,
-                                       istate,
-                                       repo->worktree, event->path,
-                                       ignore_list, fset,
-                                       repo->is_readonly,
-                                       scanned_del_dirs,
-                                       repo->changeset);
+        } else
+            remove_path_from_index (repo, istate, event->path, ignore_list,
+                                    fset, scanned_del_dirs);
 
         /* Moving files out of a dir may make it empty. */
         try_add_empty_parent_dir_entry_from_wt (repo->worktree,
@@ -3733,13 +3966,14 @@ handle_rename (SeafRepo *repo, struct index_state *istate,
                                                 ignore_list,
                                                 event->path);
 
-        add_to_changeset (repo->changeset,
-                          DIFF_STATUS_RENAMED,
-                          NULL,
-                          NULL,
-                          NULL,
-                          event->path,
-                          event->new_path);
+        if (can_rename)
+            add_to_changeset (repo->changeset,
+                              DIFF_STATUS_RENAMED,
+                              NULL,
+                              NULL,
+                              NULL,
+                              event->path,
+                              event->new_path);
     }
 
     AddOptions options;
@@ -4261,6 +4495,24 @@ is_ignore_file_path (const char *path)
     return g_strcmp0 (path, IGNORE_FILE) == 0;
 }
 
+/* Paths freed by a removed rule may never get an event of their own, so a rule
+ * change needs one scan of the whole worktree. */
+static void
+refresh_ignore_rules (SeafRepo *repo, WTStatus *status)
+{
+    if (seaf_wt_monitor_refresh_repo (seaf->wt_monitor, repo->id) < 0) {
+        seaf_warning ("Failed to refresh watch for repo %s.\n", repo->id);
+        send_file_sync_error_notification (repo->id, repo->name, "/",
+                                           SYNC_ERROR_ID_WATCH_FAILED);
+    }
+
+#if defined WIN32 || defined __APPLE__
+    /* On Linux the refresh replaces the watch, which queues the scan. */
+    wt_status_push_event (status, wt_event_new (WT_EVENT_SCAN_DIR, "", NULL));
+    g_atomic_int_set (&status->last_changed, (gint)time(NULL));
+#endif
+}
+
 static int
 apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
                                  SeafileCrypt *crypt, GList *ignore_list,
@@ -4268,7 +4520,7 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
 {
     WTStatus *status;
     WTEvent *event, *next_event;
-    gboolean not_found;
+    gboolean rules_changed = FALSE;
     char *office_path = NULL;
 
     status = seaf_wt_monitor_get_worktree_status (seaf->wt_monitor, repo->id);
@@ -4349,18 +4601,17 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             /* If consecutive CREATE_OR_UPDATE events present
                in the event queue, only process the last one.
             */
-            if (next_event &&
+            if (!event->remain_files && next_event &&
                 next_event->ev_type == event->ev_type &&
-                strcmp (next_event->path, event->path) == 0)
+                strcmp (next_event->path, event->path) == 0) {
+                /* The later event inherits the duty to end a multipart upload. */
+                next_event->replay |= event->replay;
+                event->replay = FALSE;
                 break;
-
-            if (is_ignore_file_path (event->path)) {
-                if (seaf_wt_monitor_refresh_repo (seaf->wt_monitor, repo->id) < 0) {
-                    seaf_warning ("Failed to refresh watch for repo %s.\n", repo->id);
-                    send_file_sync_error_notification (repo->id, repo->name, "/",
-                                                       SYNC_ERROR_ID_WATCH_FAILED);
-                }
             }
+
+            if (is_ignore_file_path (event->path))
+                rules_changed = TRUE;
 
             /* CREATE_OR_UPDATE event tells us the exact path of changed file/dir.
              * If the event path is not writable, we don't need to check the paths
@@ -4407,6 +4658,10 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
 
             break;
         case WT_EVENT_SCAN_DIR:
+            /* Root scans remove deleted entries in add_path_to_index. */
+            if (event->path[0] != 0 && !event->remain_files && !event->replay)
+                remove_deleted (istate, repo->worktree, event->path, ignore_list,
+                                fset, repo->id, repo->is_readonly, repo->changeset);
             if (handle_add_files (repo, istate, crypt, ignore_list,
                                   fset,
                                   status, event,
@@ -4415,13 +4670,8 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
 
             break;
         case WT_EVENT_DELETE:
-            if (is_ignore_file_path (event->path)) {
-                if (seaf_wt_monitor_refresh_repo (seaf->wt_monitor, repo->id) < 0) {
-                    seaf_warning ("Failed to refresh watch for repo %s.\n", repo->id);
-                    send_file_sync_error_notification (repo->id, repo->name, "/",
-                                                       SYNC_ERROR_ID_WATCH_FAILED);
-                }
-            }
+            if (is_ignore_file_path (event->path))
+                rules_changed = TRUE;
 
             seaf_sync_manager_delete_active_path (seaf->sync_mgr,
                                                   repo->id,
@@ -4432,8 +4682,10 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
                 unlock_office_file_on_server (repo, office_path);
             g_free (office_path);
 
-            if (check_full_path_ignore(repo->worktree, event->path, ignore_list))
+            if (check_full_path_ignore (istate, repo->worktree, event->path, ignore_list)) {
+                keep_server_copies (istate, repo->worktree, event->path, ignore_list);
                 break;
+            }
 
             if (!is_path_writable(repo->id,
                                   repo->is_readonly, event->path)) {
@@ -4450,22 +4702,8 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             }
 
             if (check_locked_file_before_remove (fset, event->path)) {
-                not_found = FALSE;
-                remove_from_index_with_prefix (istate, event->path, &not_found);
-                if (not_found)
-                    scan_subtree_for_deletion (repo->id,
-                                               istate,
-                                               repo->worktree, event->path,
-                                               ignore_list, fset,
-                                               repo->is_readonly,
-                                               &scanned_del_dirs,
-                                               repo->changeset);
-
-                remove_from_changeset (repo->changeset,
-                                       DIFF_STATUS_DELETED,
-                                       event->path,
-                                       FALSE,
-                                       NULL);
+                remove_path_from_index (repo, istate, event->path, ignore_list,
+                                        fset, &scanned_del_dirs);
 
                 try_add_empty_parent_dir_entry_from_wt (repo->worktree,
                                                         istate,
@@ -4474,13 +4712,8 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             }
             break;
         case WT_EVENT_RENAME:
-            if (is_ignore_file_path (event->path) || is_ignore_file_path (event->new_path)) {
-                if (seaf_wt_monitor_refresh_repo (seaf->wt_monitor, repo->id) < 0) {
-                    seaf_warning ("Failed to refresh watch for repo %s.\n", repo->id);
-                    send_file_sync_error_notification (repo->id, repo->name, "/",
-                                                       SYNC_ERROR_ID_WATCH_FAILED);
-                }
-            }
+            if (is_ignore_file_path (event->path) || is_ignore_file_path (event->new_path))
+                rules_changed = TRUE;
 
             handle_rename (repo, istate, crypt, ignore_list, fset, event, &scanned_del_dirs, &total_size);
             break;
@@ -4493,8 +4726,17 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             update_attributes (repo, istate, repo->worktree, event->path);
             break;
         case WT_EVENT_OVERFLOW:
-            seaf_warning ("Kernel event queue overflowed, fall back to scan.\n");
+            seaf_warning ("Event queue overflowed, fall back to scan.\n");
+#ifdef __APPLE__
+            /* The marker covers only events preceding its dequeue. Later
+             * events must still queue while the partial scan is replayed. */
+            event->ev_type = WT_EVENT_SCAN_DIR;
+            if (handle_add_files (repo, istate, crypt, ignore_list, fset,
+                                  status, event, &scanned_dirs, &total_size))
+                goto out;
+#else
             scan_worktree_for_changes (istate, repo, crypt, ignore_list, fset);
+#endif
             break;
         case WT_EVENT_WATCH_ERROR:
             seaf_warning ("Worktree watch failed for repo %s at %s.\n",
@@ -4504,6 +4746,11 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
             wt_event_free (event);
             goto out;
         }
+
+        /* A multipart event dropped or finished here must still end the
+         * upload, or every empty commit would chain another one. */
+        if (event->remain_files || event->replay)
+            end_multipart_upload (repo);
 
         if (event == last_event) {
             wt_event_free (event);
@@ -4515,6 +4762,8 @@ apply_worktree_changes_to_index (SeafRepo *repo, struct index_state *istate,
     }
 
 out:
+    if (rules_changed)
+        refresh_ignore_rules (repo, status);
     wt_status_unref (status);
     string_list_free (scanned_dirs);
     string_list_free (scanned_del_dirs);
@@ -4586,6 +4835,17 @@ commit_tree (SeafRepo *repo, const char *root_id,
     if (seaf_commit_manager_add_commit (seaf->commit_mgr, commit) < 0)
         return -1;
 
+    /* Record the gate before this snapshot can become uploadable, including
+     * after a crash between saving the local branch and starting HTTP. */
+    if (repo->change_burst && repo->change_burst->hold) {
+        if (save_repo_property (repo->manager, repo->id, UPLOAD_HOLD_KEY,
+                                commit->commit_id) < 0) {
+            seaf_commit_unref (commit);
+            return -1;
+        }
+        g_atomic_int_set (&repo->upload_held, TRUE);
+        g_clear_pointer (&repo->change_burst, g_free);
+    }
     seaf_branch_set_commit (repo->head, commit->commit_id);
     seaf_branch_manager_update_branch (seaf->branch_mgr, repo->head);
 
@@ -4720,14 +4980,19 @@ seaf_repo_index_commit (SeafRepo *repo,
     }
 
     repo->changeset = changeset;
+    /* A startup or manual scan can also pick up a large unattended build. */
+    changeset->activity_repo = repo;
+    changeset->quiet_scan = is_initial_commit || is_force_commit;
 
     if (index_add (repo, &istate, is_force_commit, &event_list) < 0) {
         g_set_error (error, SEAFILE_DOMAIN, SEAF_ERR_GENERAL, "Failed to add");
         goto out;
     }
 
-    if (!istate.cache_changed)
+    if (!istate.cache_changed) {
+        change_burst_drop_hold (repo->change_burst);
         goto out;
+    }
 
     new_root_id = commit_tree_from_changeset (changeset);
     if (!new_root_id) {
@@ -4756,6 +5021,7 @@ seaf_repo_index_commit (SeafRepo *repo,
             compare_index_changeset (&istate, changeset);
 
         update_index (&istate, index_path);
+        change_burst_drop_hold (repo->change_burst);
         goto out;
     }
 
@@ -4791,6 +5057,7 @@ out:
     g_free (desc);
     seaf_commit_unref (head);
     g_free (new_root_id);
+    repo->changeset = NULL;
     changeset_free (changeset);
     g_list_free_full (diff_results, (GDestroyNotify)diff_entry_free);
     discard_index (&istate);
@@ -8051,6 +8318,14 @@ load_repo (SeafRepoManager *manager, const char *repo_id)
 
     char *value;
 
+    if (repo->head) {
+        pthread_mutex_lock (&manager->priv->db_lock);
+        upload_hold_prune (manager->priv->db, repo->id, repo->head->commit_id);
+        pthread_mutex_unlock (&manager->priv->db_lock);
+        if (seaf_repo_upload_held (repo, repo->head->commit_id) == 1)
+            g_atomic_int_set (&repo->upload_held, TRUE);
+    }
+
     value = load_repo_property (manager, repo->id, REPO_AUTO_SYNC);
     if (g_strcmp0(value, "false") == 0) {
         repo->auto_sync = 0;
@@ -8310,11 +8585,12 @@ load_repos (SeafRepoManager *manager, const char *seaf_dir)
     }
 }
 
-static void
+static int
 save_repo_property (SeafRepoManager *manager,
                     const char *repo_id,
                     const char *key, const char *value)
 {
+    int rc;
     sqlite3 *db = manager->priv->db;
 
     pthread_mutex_lock (&manager->priv->db_lock);
@@ -8323,13 +8599,13 @@ save_repo_property (SeafRepoManager *manager,
                                     "SELECT repo_id FROM RepoProperty WHERE repo_id=? AND key=?",
                                     2, "string", repo_id,
                                     "string", key)) {
-        sqlite_query_exec (db,
+        rc = sqlite_query_exec (db,
                            "UPDATE RepoProperty SET value=? WHERE repo_id=? and key=?",
                            3, "string", value,
                            "string", repo_id,
                            "string", key);
     } else {
-        sqlite_query_exec (db,
+        rc = sqlite_query_exec (db,
                            "INSERT INTO RepoProperty VALUES (?, ?, ?)",
                            3, "string", repo_id,
                            "string", key,
@@ -8337,6 +8613,17 @@ save_repo_property (SeafRepoManager *manager,
     }
 
     pthread_mutex_unlock (&manager->priv->db_lock);
+    return rc;
+}
+
+int
+seaf_repo_upload_held (SeafRepo *repo, const char *commit_id)
+{
+    SeafRepoManagerPriv *priv = repo->manager->priv;
+    pthread_mutex_lock (&priv->db_lock);
+    int held = upload_hold_query (priv->db, repo->id, commit_id);
+    pthread_mutex_unlock (&priv->db_lock);
+    return held;
 }
 
 int
@@ -8350,6 +8637,18 @@ seaf_repo_manager_set_repo_property (SeafRepoManager *manager,
     repo = seaf_repo_manager_get_repo (manager, repo_id);
     if (!repo)
         return -1;
+
+    if (strcmp (key, UPLOAD_HOLD_KEY) == 0)
+        return -1;
+    if (strcmp (key, UPLOAD_RELEASE_KEY) == 0) {
+        sqlite3 *db = manager->priv->db;
+        pthread_mutex_lock (&manager->priv->db_lock);
+        gboolean released = upload_hold_release (db, repo_id, value);
+        pthread_mutex_unlock (&manager->priv->db_lock);
+        if (released)
+            g_atomic_int_set (&repo->upload_held, FALSE);
+        return released ? 0 : -1;
+    }
 
     if (strcmp(key, REPO_AUTO_SYNC) == 0) {
         if (!seaf->started) {
@@ -8817,7 +9116,8 @@ GList *seaf_repo_load_ignore_files (const char *worktree)
         else
             pattern = g_strdup_printf("%s/%s", worktree, path);
 
-        list = g_list_prepend(list, pattern);
+        list = g_list_prepend (list, g_pattern_spec_new (pattern));
+        g_free (pattern);
     }
 
     fclose(fp);
@@ -8834,8 +9134,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
 {
     char *str;
     SeafStat st;
-    GPatternSpec *ignore_spec;
     GList *p;
+
+    if (!ignore_list)
+        return FALSE;
 
     str = g_strdup(fullpath);
 
@@ -8846,15 +9148,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
     }
 
     for (p = ignore_list; p != NULL; p = p->next) {
-        char *pattern = (char *)p->data;
-
-        ignore_spec = g_pattern_spec_new(pattern);
-        if (g_pattern_match_string(ignore_spec, str)) {
+        if (g_pattern_match_string (p->data, str)) {
             g_free (str);
-            g_pattern_spec_free(ignore_spec);
             return TRUE;
         }
-        g_pattern_spec_free(ignore_spec);
     }
 
     g_free (str);
@@ -8872,7 +9169,7 @@ void seaf_repo_free_ignore_files (GList *ignore_list)
         return;
 
     for (p = ignore_list; p != NULL; p = p->next)
-        free(p->data);
+        g_pattern_spec_free (p->data);
 
     g_list_free (ignore_list);
 }

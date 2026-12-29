@@ -24,6 +24,7 @@ endif
 bin_PROGRAMS = seaf-daemon
 
 noinst_HEADERS = \
+	change-burst.h upload-hold.h dir-ancestry.h path-ancestry.h \
 	job-mgr.h \
 	timer.h \
 	cevent.h \
@@ -62,12 +63,12 @@ ws_src = notif-mgr.c
 endif
 endif
 
-common_src = \
+session_src = \
 	job-mgr.c timer.c cevent.c \
 	http-tx-mgr.c \
 	vc-utils.c \
-	sync-mgr.c seafile-session.c \
-	../common/seafile-crypt.c ../common/diff-simple.c $(wt_monitor_src) \
+	seafile-session.c \
+	../common/seafile-crypt.c ../common/diff-simple.c \
 	clone-mgr.c \
 	seafile-config.c \
 	seafile-error.c \
@@ -90,6 +91,7 @@ common_src = \
 	change-set.c \
 	$(ws_src)
 
+common_src = sync-mgr.c $(wt_monitor_src) $(session_src)
 
 seaf_daemon_SOURCES = seaf-daemon.c $(common_src)
 
@@ -102,3 +104,15 @@ seaf_daemon_LDADD = $(top_builddir)/lib/libseafile_common.la \
 	@WS_LIBS@ @ARGON2_LIBS@
 
 seaf_daemon_LDFLAGS = @CONSOLE@
+
+if !WIN32
+check_PROGRAMS = test-dir-ancestry test-change-burst test-sync-session
+# Includes sync-mgr.c and fakes the worktree monitor.
+test_sync_session_SOURCES = test-sync-session.c wt-monitor-structs.c $(session_src)
+test_sync_session_LDADD = $(seaf_daemon_LDADD)
+test_change_burst_SOURCES = test-change-burst.c
+test_change_burst_LDADD = @GLIB2_LIBS@ -lsqlite3
+TESTS = $(check_PROGRAMS)
+test_dir_ancestry_SOURCES = test-dir-ancestry.c
+test_dir_ancestry_LDADD = @GLIB2_LIBS@
+endif
