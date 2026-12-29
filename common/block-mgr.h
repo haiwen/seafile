@@ -44,8 +44,8 @@ seaf_block_manager_open_block (SeafBlockManager *mgr,
  * Read data from a block.
  * The semantics is similar to readn.
  *
- * @handle: Hanlde returned by seaf_block_manager_open_block().
- * @buf: Data wuold be copied into this buf.
+ * @handle: Handle returned by seaf_block_manager_open_block().
+ * @buf: Data would be copied into this buf.
  * @len: At most @len bytes would be read.
  *
  * Returns: the bytes read.
@@ -59,7 +59,7 @@ seaf_block_manager_read_block (SeafBlockManager *mgr,
  * Write data to a block.
  * The semantics is similar to writen.
  *
- * @handle: Hanlde returned by seaf_block_manager_open_block().
+ * @handle: Handle returned by seaf_block_manager_open_block().
  * @buf: Data to be written to the block.
  * @len: At most @len bytes would be written.
  *
@@ -74,7 +74,7 @@ seaf_block_manager_write_block (SeafBlockManager *mgr,
  * Commit a block to storage.
  * The block must be opened for write.
  *
- * @handle: Hanlde returned by seaf_block_manager_open_block().
+ * @handle: Handle returned by seaf_block_manager_open_block().
  *
  * Returns: 0 on success, -1 on error.
  */
@@ -85,7 +85,7 @@ seaf_block_manager_commit_block (SeafBlockManager *mgr,
 /*
  * Close an open block.
  *
- * @handle: Hanlde returned by seaf_block_manager_open_block().
+ * @handle: Handle returned by seaf_block_manager_open_block().
  *
  * Returns: 0 on success, -1 on error.
  */

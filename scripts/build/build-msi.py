@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: UTF-8
 
-'''This scirpt builds the seafile windows msi installer.
+'''This script builds the seafile windows msi installer.
 
 Some notes:
 
@@ -41,7 +41,7 @@ error_exit = False
 ### Global variables
 ####################
 
-# command line configuartion
+# command line configuration
 conf = {}
 
 # The retry times when sign programs
@@ -128,7 +128,7 @@ def error(msg=None, usage=None):
 
 def run_argv(argv, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
     with open(os.devnull, 'w') as devnull:
@@ -225,7 +225,7 @@ class Project(object):
         raise NotImplementedError
 
     def get_source_commit_id(self):
-        '''By convetion, we record the commit id of the source code in the
+        '''By convention, we record the commit id of the source code in the
         file "<projdir>/latest_commit"
 
         '''
@@ -624,7 +624,7 @@ def setup_build_env():
                       seperator=';')
                       # to_mingw_path(os.path.join(prefix, 'lib', 'pkgconfig')))
 
-    # specifiy the directory for wix temporary files
+    # specify the directory for wix temporary files
     wix_temp_dir = os.path.join(conf[CONF_BUILDDIR], 'wix-temp')
     os.environ['WIX_TEMP'] = wix_temp_dir
 
@@ -810,7 +810,7 @@ def prepare_msi():
 def sign_executables():
     certfile = conf.get(CONF_CERTFILE)
     if certfile is None:
-        info('exectuable signing is skipped since no cert is provided.')
+        info('executable signing is skipped since no cert is provided.')
         return
 
     pack_dir = os.path.join(conf[CONF_BUILDDIR], 'pack')
@@ -934,7 +934,7 @@ def build_msi():
     else:
         strip_symbols()
 
-    # Only sign the exectuables after stripping symbols.
+    # Only sign the executables after stripping symbols.
     if need_sign():
         sign_executables()
 

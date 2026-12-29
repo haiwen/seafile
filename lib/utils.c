@@ -1240,7 +1240,7 @@ ccnet_expand_path (const char *src)
     }
     memcpy(p, q, strlen(q));
 
-    /* delete the charactor '\' or '/' at the end of the path
+    /* delete the character '\' or '/' at the end of the path
      * because the function stat faied to deal with directory names
      * with '\' or '/' in the end */
     p = new_path + strlen(new_path) - 1;

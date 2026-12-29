@@ -207,7 +207,7 @@ fail:
 /*
  * Returns common ancesstor for two branches.
  * Any two commits should have a common ancestor.
- * So returning NULL indicates an error, for e.g. corupt commit.
+ * So returning NULL indicates an error, for e.g. corrupt commit.
  */
 SeafCommit *
 get_merge_base (SeafCommit *head, SeafCommit *remote)

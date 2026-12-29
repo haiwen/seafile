@@ -147,7 +147,7 @@ seaf_repo_manager_get_locked_file_set (SeafRepoManager *mgr, const char *repo_id
 
     pthread_mutex_lock (&mgr->priv->db_lock);
 
-    /* Ingore database error. We return an empty set on error. */
+    /* Ignore database error. We return an empty set on error. */
     sqlite_foreach_selected_row (mgr->priv->db,
                                  "SELECT path, operation, old_mtime, file_id FROM LockedFiles WHERE repo_id=?",
                                  load_locked_file, locked_files,
@@ -3608,7 +3608,7 @@ update_path_sync_status (SeafRepo *repo, WTStatus *status,
 }
 
 /* Excel first writes update to a temporary file and then rename the file to
- * xlsx. Unfortunately the temp file dosen't have specific pattern.
+ * xlsx. Unfortunately the temp file doesn't have specific pattern.
  * We can only ignore renaming from non xlsx file to xlsx file.
  */
 static gboolean
@@ -4750,7 +4750,7 @@ seaf_repo_index_commit (SeafRepo *repo,
     if (strcmp (head->root_id, new_root_id) == 0) {
         seaf_message ("No change to the fs tree of repo %s\n", repo->id);
         /* If no file modification and addition are missing, and the new root
-         * id is the same as the old one, skip commiting.
+         * id is the same as the old one, skip committing.
          */
         if (!is_initial_commit && !is_force_commit)
             compare_index_changeset (&istate, changeset);
@@ -6416,7 +6416,7 @@ delete_worktree_dir (const char *repo_id,
 #endif
 
     /* If for some reason the dir cannot be removed, try to move it to a trash folder
-     * under Seafile folder. Otherwise the removed folder will be created agian on the
+     * under Seafile folder. Otherwise the removed folder will be created again on the
      * server, which will confuse the users.
      */
     if (g_file_test (full_path, G_FILE_TEST_EXISTS)) {

@@ -422,7 +422,7 @@ seaf_fs_manager_checkout_file (SeafFSManager *mgr,
          * the repo is created. So we can't get user email from repo at this point.
          * So a email parameter is needed.
          * For old syncing protocol, repo always exists when files are checked out.
-         * This is a quick and dirty hack. A cleaner solution should modifiy the
+         * This is a quick and dirty hack. A cleaner solution should modify the
          * code of old syncing protocol to pass in email too. But I don't want to
          * spend more time on the nearly obsoleted code.
          */

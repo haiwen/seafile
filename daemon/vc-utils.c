@@ -111,7 +111,7 @@ commit_trees_cb (const char *repo_id, int version,
     seaf_dir = seaf_dir_new (NULL, dirents, dir_version_from_repo_version(version));
     hex_to_rawdata (seaf_dir->dir_id, it->sha1, 20);
 
-    /* Dir's mtime is the latest of all dir entires. */
+    /* Dir's mtime is the latest of all dir entries. */
     guint64 dir_mtime = 0;
     SeafDirent *dent;
     for (ptr = dirents; ptr; ptr = ptr->next) {

@@ -51,7 +51,7 @@ seafile_generate_repo_salt (char *repo_salt);
 
 /*
  * Generate the real key used to encrypt data.
- * The key 32 bytes long and encrpted with @passwd.
+ * The key 32 bytes long and encrypted with @passwd.
  */
 int
 seafile_generate_random_key (const char *passwd,

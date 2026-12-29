@@ -203,7 +203,7 @@ start_watch_dir_change(SeafWTMonitorPriv *priv, HANDLE dir_handle)
         init_overlapped(&aux->ol);
     }
 
-    /* The ending W of this function indicates that the info recevied about
+    /* The ending W of this function indicates that the info received about
        the change would be in Unicode(specifically, the name of the file that
        is changed would be encoded in wide char).
     */
@@ -591,7 +591,7 @@ wt_monitor_job_win32 (void *vmonitor)
             } else
                 priv->cmd_bytes_read = 0;
 
-            seaf_debug ("recevied a pipe cmd, type %d for repo %s\n",
+            seaf_debug ("received a pipe cmd, type %d for repo %s\n",
                         priv->cmd.type, priv->cmd.repo_id);
 
             handle_watch_command (monitor, &priv->cmd);

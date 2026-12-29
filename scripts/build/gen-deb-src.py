@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # coding: UTF-8
 
-'''This scirpt builds the seafile debian source tarball. In this tarball,
+'''This script builds the seafile debian source tarball. In this tarball,
 libsearpc and ccnet is also included.
 
 '''
@@ -30,7 +30,7 @@ import atexit
 ### Global variables
 ####################
 
-# command line configuartion
+# command line configuration
 conf = {}
 
 # key names in the conf dictionary.
@@ -78,7 +78,7 @@ def error(msg=None, usage=None):
 
 def run_argv(argv, cwd=None, env=None, suppress_stdout=False, suppress_stderr=False):
     '''Run a program and wait it to finish, and return its exit code. The
-    standard output of this program is supressed.
+    standard output of this program is suppressed.
 
     '''
 

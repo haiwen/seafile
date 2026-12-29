@@ -3,7 +3,7 @@
 #ifndef SEAF_TIMER_H
 #define SEAF_TIMER_H
 
-/* return TRUE to reschedule the timer, return FALSE to cancle the timer */
+/* return TRUE to reschedule the timer, return FALSE to cancel the timer */
 typedef int (*TimerCB) (void *data);
 
 struct SeafTimer;
