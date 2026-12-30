@@ -34,6 +34,8 @@
 #define CHECK_FOLDER_PERMS_INTERVAL 30 /* 30s */
 #define JWT_TOKEN_EXPIRE_TIME 3*24*3600 /* 3 days */
 
+#define MAX_SYNC_REPO_COUNT 5000
+
 #define SYNC_PERM_ERROR_RETRY_TIME 2
 
 struct _HttpServerState {
@@ -3278,6 +3280,59 @@ seaf_sync_manager_refresh_path (SeafSyncManager *mgr, const char *path)
 
 #endif
 
+static gboolean
+get_head_commit_ids_for_batch (HttpServerState *state,
+                               GList *repo_id_list,
+                               GHashTable *head_commit_map,
+                               int *status)
+{
+    GHashTable *batch_map = http_tx_manager_get_head_commit_ids (seaf->http_tx_mgr,
+                                                                 state->effective_host,
+                                                                 state->use_fileserver_port,
+                                                                 repo_id_list, status);
+    if (!batch_map)
+        return FALSE;
+
+    GHashTableIter iter;
+    gpointer key, value;
+
+    g_hash_table_iter_init (&iter, batch_map);
+    while (g_hash_table_iter_next (&iter, &key, &value)) {
+        g_hash_table_replace (head_commit_map, g_strdup (key), g_strdup (value));
+    }
+    g_hash_table_destroy (batch_map);
+
+    return TRUE;
+}
+
+static GHashTable *
+get_head_commit_ids_in_batchs (HttpServerState *state, GList *repo_id_list, int *status)
+{
+    GList *batch = NULL;
+    GList *ptr;
+    int batch_size = 0;
+    GHashTable *head_commit_map = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
+
+    for (ptr = repo_id_list; ptr; ptr = ptr->next) {
+        batch = g_list_prepend (batch, ptr->data);
+        batch_size++;
+
+        if (batch_size == MAX_SYNC_REPO_COUNT || !ptr->next) {
+            gboolean success = get_head_commit_ids_for_batch (state, batch,
+                                                              head_commit_map, status);
+            g_list_free (batch);
+            if (!success) {
+                g_hash_table_destroy (head_commit_map);
+                return NULL;
+            }
+            batch = NULL;
+            batch_size = 0;
+        }
+    }
+
+    return head_commit_map;
+}
+
 static void
 update_head_commit_ids_for_server (gpointer key, gpointer value, gpointer user_data)
 {
@@ -3297,10 +3352,15 @@ update_head_commit_ids_for_server (gpointer key, gpointer value, gpointer user_d
             return;
         }
 
-        GHashTable *new_map = http_tx_manager_get_head_commit_ids (seaf->http_tx_mgr,
-                                                                   state->effective_host,
-                                                                   state->use_fileserver_port,
-                                                                   repo_id_list, &status);
+        GHashTable *new_map = NULL;
+        if (g_list_length (repo_id_list) <= MAX_SYNC_REPO_COUNT) {
+            new_map = http_tx_manager_get_head_commit_ids (seaf->http_tx_mgr,
+                                                           state->effective_host,
+                                                           state->use_fileserver_port,
+                                                           repo_id_list, &status);
+        } else {
+            new_map = get_head_commit_ids_in_batchs (state, repo_id_list, &status);
+        }
         if (new_map) {
             //If the fileserver hangs up before sending events to the notification server,
             // the client will not receive the updates, and some updates will be lost.
