@@ -15,6 +15,7 @@
 #include "vc-utils.h"
 
 #include "sync-status-tree.h"
+#include "path-ancestry.h"
 #include "diff-simple.h"
 
 #ifdef WIN32
@@ -3001,6 +3002,23 @@ seaf_sync_manager_delete_active_path (SeafSyncManager *mgr,
     pthread_mutex_unlock (&mgr->priv->paths_lock);
 }
 
+void
+seaf_sync_manager_clear_ignored_path (SeafSyncManager *mgr,
+                                      const char *repo_id,
+                                      const char *path)
+{
+    ActivePathsInfo *info;
+
+    pthread_mutex_lock (&mgr->priv->paths_lock);
+
+    info = g_hash_table_lookup (mgr->priv->active_paths, repo_id);
+    if (info && (SyncStatus) g_hash_table_lookup (info->paths, path) ==
+        SYNC_STATUS_IGNORED)
+        g_hash_table_remove (info->paths, path);
+
+    pthread_mutex_unlock (&mgr->priv->paths_lock);
+}
+
 static char *path_status_tbl[] = {
     "none",
     "syncing",
@@ -3099,6 +3117,13 @@ seaf_sync_manager_get_path_sync_status (SeafSyncManager *mgr,
         else if (sync_status_tree_exists (info->synced_tree, path_nfc))
             ret = SYNC_STATUS_SYNCED;
     }
+#ifndef WIN32
+    /* POSIX scans record only the topmost ignored dir, not its contents. */
+    if (ret == SYNC_STATUS_NONE &&
+        path_has_ancestor_value (info->paths, path_nfc,
+                                 (void *)SYNC_STATUS_IGNORED))
+        ret = SYNC_STATUS_IGNORED;
+#endif
 
     pthread_mutex_unlock (&mgr->priv->paths_lock);
 

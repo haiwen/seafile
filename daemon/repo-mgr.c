@@ -6,6 +6,8 @@
 #ifdef WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include "dir-ancestry.h"
 #endif
 
 #include <pthread.h>
@@ -1799,8 +1801,13 @@ typedef struct AddParams {
 
 static int
 add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
-                   AddParams *params, gboolean ignored)
+                   AddParams *params, gboolean ignored,
+                   const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, st, parent))
+        return 0;
+
     AddOptions *options = params->options;
     GDir *dir;
     const char *dname;
@@ -1814,6 +1821,22 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         return 0;
     }
 
+    /* Ignored subtrees are never indexed; one entry on the topmost ignored
+     * dir lets status lookups cover its descendants without walking them. */
+    if (ignored) {
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              params->repo_id,
+                                              path,
+                                              S_IFDIR,
+                                              SYNC_STATUS_IGNORED,
+                                              TRUE);
+        return 0;
+    }
+
+    if (options && options->startup_scan)
+        seaf_sync_manager_clear_ignored_path (seaf->sync_mgr,
+                                              params->repo_id, path);
+
     dir = g_dir_open (full_path, 0, NULL);
     if (!dir) {
         seaf_warning ("Failed to open dir %s: %s.\n", full_path, strerror(errno));
@@ -1824,10 +1847,8 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
                                               S_IFDIR,
                                               SYNC_STATUS_ERROR,
                                               TRUE);
-        if (!ignored) {
-            send_file_sync_error_notification (params->repo_id, NULL, path,
-                                               SYNC_ERROR_ID_INDEX_ERROR);
-        }
+        send_file_sync_error_notification (params->repo_id, NULL, path,
+                                           SYNC_ERROR_ID_INDEX_ERROR);
         return 0;
     }
 
@@ -1864,10 +1885,10 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
             continue;
         }
 
-        if (ignored || should_ignore(full_path, dname, params->ignore_list)) {
+        if (should_ignore(full_path, dname, params->ignore_list)) {
             if (options && options->startup_scan) {
                 if (S_ISDIR(sub_st.st_mode))
-                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE);
+                    add_dir_recursive (subpath, full_subpath, &sub_st, params, TRUE, &current);
                 else
                     seaf_sync_manager_update_active_path (seaf->sync_mgr,
                                                           params->repo_id,
@@ -1884,7 +1905,7 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         ++n;
 
         if (S_ISDIR(sub_st.st_mode))
-            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE);
+            add_dir_recursive (subpath, full_subpath, &sub_st, params, FALSE, &current);
         else if (S_ISREG(sub_st.st_mode))
             add_file (params->repo_id,
                       params->version,
@@ -1902,16 +1923,6 @@ add_dir_recursive (const char *path, const char *full_path, SeafStat *st,
         g_free (full_subpath);
     }
     g_dir_close (dir);
-
-    if (ignored) {
-        seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                              params->repo_id,
-                                              path,
-                                              S_IFDIR,
-                                              SYNC_STATUS_IGNORED,
-                                              TRUE);
-        return 0;
-    }
 
     if (options)
         is_writable = is_path_writable(params->repo_id,
@@ -2026,7 +2037,7 @@ add_recursive (const char *repo_id,
             .options = options,
         };
 
-        add_dir_recursive (path, full_path, &st, &params, FALSE);
+        add_dir_recursive (path, full_path, &st, &params, FALSE, NULL);
     }
 
     g_free (full_path);
@@ -3422,8 +3433,14 @@ update_active_path_recursive (SeafRepo *repo,
                               const char *path,
                               struct index_state *istate,
                               GList *ignore_list,
-                              gboolean ignored)
+                              gboolean ignored,
+                              const struct stat *dir_st,
+                              const DirAncestor *parent)
 {
+    DirAncestor current;
+    if (!enter_directory (&current, dir_st, parent))
+        return;
+
     GDir *dir;
     GError *error = NULL;
     const char *name;
@@ -3431,6 +3448,18 @@ update_active_path_recursive (SeafRepo *repo,
     char *full_path, *full_sub_path, *sub_path;
     struct stat st;
     gboolean ignore_sub;
+
+    /* Same pruning as add_dir_recursive: mark the topmost ignored dir only. */
+    if (ignored) {
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              repo->id,
+                                              path,
+                                              S_IFDIR,
+                                              SYNC_STATUS_IGNORED,
+                                              TRUE);
+        return;
+    }
+    seaf_sync_manager_clear_ignored_path (seaf->sync_mgr, repo->id, path);
 
     full_path = g_build_filename(repo->worktree, path, NULL);
 
@@ -3449,9 +3478,7 @@ update_active_path_recursive (SeafRepo *repo,
         sub_path = g_strconcat (path, "/", dname, NULL);
         full_sub_path = g_strconcat (full_path, "/", dname, NULL);
 
-        ignore_sub = FALSE;
-        if (ignored || should_ignore(full_path, dname, ignore_list))
-            ignore_sub = TRUE;
+        ignore_sub = should_ignore(full_path, dname, ignore_list);
 
         if (seaf->ignore_symlinks && is_symlink(full_sub_path)) {
             g_free (dname);
@@ -3470,7 +3497,7 @@ update_active_path_recursive (SeafRepo *repo,
 
         if (S_ISDIR(st.st_mode)) {
             update_active_path_recursive (repo, sub_path, istate, ignore_list,
-                                          ignore_sub);
+                                          ignore_sub, &st, &current);
         } else if (S_ISREG(st.st_mode)) {
             update_active_file (repo, sub_path, &st, istate,
                                 ignore_sub);
@@ -3492,28 +3519,19 @@ update_active_path_recursive (SeafRepo *repo,
         return;
 
     if (n == 0 && path[0] != 0) {
-        if (ignored) {
-            seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                                  repo->id,
-                                                  path,
-                                                  S_IFDIR,
-                                                  SYNC_STATUS_IGNORED,
-                                                  TRUE);
-        } else {
-            /* There is no need to update an empty dir. */
-            SyncStatus status;
-            struct cache_entry *ce = index_name_exists(istate, path, strlen(path), 0);
-            if (!ce)
-                status = SYNC_STATUS_SYNCING;
-            else
-                status = SYNC_STATUS_SYNCED;
-            seaf_sync_manager_update_active_path (seaf->sync_mgr,
-                                                  repo->id,
-                                                  path,
-                                                  S_IFDIR,
-                                                  status,
-                                                  TRUE);
-        }
+        /* There is no need to update an empty dir. */
+        SyncStatus status;
+        struct cache_entry *ce = index_name_exists(istate, path, strlen(path), 0);
+        if (!ce)
+            status = SYNC_STATUS_SYNCING;
+        else
+            status = SYNC_STATUS_SYNCED;
+        seaf_sync_manager_update_active_path (seaf->sync_mgr,
+                                              repo->id,
+                                              path,
+                                              S_IFDIR,
+                                              status,
+                                              TRUE);
     }
 }
 
@@ -3541,7 +3559,12 @@ process_active_path (SeafRepo *repo, const char *path,
             update_active_file (repo, path, &st, istate, ignored);
         }
     } else {
+#ifdef WIN32
         update_active_path_recursive (repo, path, istate, ignore_list, ignored);
+#else
+        update_active_path_recursive (repo, path, istate, ignore_list, ignored,
+                                      &st, NULL);
+#endif
     }
 
     g_free (fullpath);
@@ -8817,7 +8840,8 @@ GList *seaf_repo_load_ignore_files (const char *worktree)
         else
             pattern = g_strdup_printf("%s/%s", worktree, path);
 
-        list = g_list_prepend(list, pattern);
+        list = g_list_prepend (list, g_pattern_spec_new (pattern));
+        g_free (pattern);
     }
 
     fclose(fp);
@@ -8834,8 +8858,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
 {
     char *str;
     SeafStat st;
-    GPatternSpec *ignore_spec;
     GList *p;
+
+    if (!ignore_list)
+        return FALSE;
 
     str = g_strdup(fullpath);
 
@@ -8846,15 +8872,10 @@ seaf_repo_check_ignore_file (GList *ignore_list, const char *fullpath)
     }
 
     for (p = ignore_list; p != NULL; p = p->next) {
-        char *pattern = (char *)p->data;
-
-        ignore_spec = g_pattern_spec_new(pattern);
-        if (g_pattern_match_string(ignore_spec, str)) {
+        if (g_pattern_match_string (p->data, str)) {
             g_free (str);
-            g_pattern_spec_free(ignore_spec);
             return TRUE;
         }
-        g_pattern_spec_free(ignore_spec);
     }
 
     g_free (str);
@@ -8872,7 +8893,7 @@ void seaf_repo_free_ignore_files (GList *ignore_list)
         return;
 
     for (p = ignore_list; p != NULL; p = p->next)
-        free(p->data);
+        g_pattern_spec_free (p->data);
 
     g_list_free (ignore_list);
 }

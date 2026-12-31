@@ -160,6 +160,12 @@ seaf_sync_manager_delete_active_path (SeafSyncManager *mgr,
                                       const char *repo_id,
                                       const char *path);
 
+/* Drop a stale ignored entry for a path that is no longer ignored. */
+void
+seaf_sync_manager_clear_ignored_path (SeafSyncManager *mgr,
+                                      const char *repo_id,
+                                      const char *path);
+
 char *
 seaf_sync_manager_get_path_sync_status (SeafSyncManager *mgr,
                                         const char *repo_id,
